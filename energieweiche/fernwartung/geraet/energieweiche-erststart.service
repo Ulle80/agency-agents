@@ -1,0 +1,13 @@
+[Unit]
+Description=Energieweiche Fernwartung: Anmeldung beim ersten Start
+After=network-online.target energieweiche-firewall.service netbird.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/energieweiche/registriert
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/energieweiche-fernwartung erststart
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

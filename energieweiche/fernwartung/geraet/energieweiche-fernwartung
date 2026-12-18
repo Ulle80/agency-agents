@@ -16,6 +16,12 @@
 #   energieweiche-fernwartung aus | an          Fernwartung ab- bzw. wieder einschalten (Kunden-Schalter)
 #   energieweiche-fernwartung netbird-update    NetBird-Client auf die neueste Version bringen
 #   energieweiche-fernwartung evcc-installieren evcc aus dem offiziellen APT-Repo installieren
+#   energieweiche-fernwartung evcc-update       evcc auf die neueste Version bringen
+#   energieweiche-fernwartung admin-zugang "<ssh-public-key>"
+#                                               SSH-Zugang fuer die Verwaltungs-App (Benutzer ewadmin,
+#                                               darf per sudo nur evcc-update und status)
+#   energieweiche-fernwartung installieren --admin
+#                                               fuer den Verwaltungsrechner: NetBird ohne Geraete-Firewall
 #
 # Optionen fuer "registrieren":
 #   --setup-key KEY | --setup-key-file DATEI  (oder Umgebungsvariable NB_SETUP_KEY)
@@ -24,7 +30,7 @@
 
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 # EW_ROOT: nur fuer den Image-Bau (Dateien in ein gemountetes Root-Dateisystem schreiben)
 R="${EW_ROOT:-}"
 NETBIRD_BIN="${R}/usr/bin/netbird"
@@ -158,6 +164,8 @@ EOF
 
 cmd_installieren() {
   need_root
+  local admin=0
+  [ "${1:-}" = "--admin" ] && admin=1
   local missing=()
   command -v curl >/dev/null || missing+=(curl)
   command -v nft  >/dev/null || missing+=(nftables)
@@ -168,9 +176,18 @@ cmd_installieren() {
   fi
   [ -x "$NETBIRD_BIN" ] || install_netbird_binary "${NETBIRD_VERSION:-}"
   write_netbird_unit
+  [ -e /dev/net/tun ] || log "WARNUNG: /dev/net/tun fehlt. Im LXC-Container muss TUN freigegeben sein (macht das Proxmox-Skript)."
+  if [ "$admin" -eq 1 ]; then
+    # Verwaltungsrechner: baut selbst Verbindungen auf, die Geraete-Firewall wuerde die Antworten verwerfen
+    sed -i '/^ExecStartPost=/d' "$NETBIRD_UNIT"
+    systemctl daemon-reload
+    systemctl enable --now netbird.service
+    mkdir -p "$STATE_DIR"; touch "${STATE_DIR}/admin"
+    log "Installation (Verwaltungsrechner) fertig."
+    return 0
+  fi
   write_firewall
   sysctl -q -p "$SYSCTL_FILE" 2>/dev/null || log "Hinweis: sysctl nicht setzbar (z. B. im Container), Firewall blockiert Forwarding trotzdem."
-  [ -e /dev/net/tun ] || log "WARNUNG: /dev/net/tun fehlt. Im LXC-Container muss TUN freigegeben sein (macht das Proxmox-Skript)."
   systemctl daemon-reload
   systemctl enable --now energieweiche-firewall.service netbird.service
   mkdir -p "$STATE_DIR"
@@ -182,6 +199,8 @@ do_register() {
   local args=(up --setup-key-file "$key_file" --management-url "$mgmt"
               --disable-server-routes --block-lan-access --disable-client-routes)
   [ -n "$name" ] && args+=(--hostname "$name")
+  # Verwaltungsrechner nimmt keine Verbindungen aus dem VPN an
+  [ -f "${STATE_DIR}/admin" ] && args+=(--block-inbound)
   local i
   for i in $(seq 1 30); do
     if "$NETBIRD_BIN" "${args[@]}"; then
@@ -305,6 +324,48 @@ cmd_evcc_installieren() {
   log "evcc laeuft auf Port 7070."
 }
 
+cmd_evcc_update() {
+  need_root
+  command -v evcc >/dev/null || die "evcc ist nicht als Paket installiert."
+  apt-get update -qq
+  local before after
+  before=$(dpkg-query -W -f='${Version}' evcc 2>/dev/null || echo "?")
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade evcc >/dev/null
+  after=$(dpkg-query -W -f='${Version}' evcc 2>/dev/null || echo "?")
+  if [ "$before" = "$after" ]; then
+    echo "evcc ${after} ist aktuell."
+  else
+    systemctl restart evcc
+    echo "evcc aktualisiert: ${before} -> ${after}"
+  fi
+}
+
+cmd_admin_zugang() {
+  need_root
+  local key="${1:-}"
+  [[ "$key" =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+ ]] || die "Bitte den oeffentlichen SSH-Schluessel der Verwaltungs-App angeben (ssh-ed25519 ...)."
+  id ewadmin >/dev/null 2>&1 || useradd --create-home --shell /bin/bash ewadmin
+  passwd -l ewadmin >/dev/null
+  install -d -m 700 -o ewadmin -g ewadmin /home/ewadmin/.ssh
+  printf '%s\n' "$key" > /home/ewadmin/.ssh/authorized_keys
+  chown ewadmin:ewadmin /home/ewadmin/.ssh/authorized_keys
+  chmod 600 /home/ewadmin/.ssh/authorized_keys
+  cat > /etc/sudoers.d/energieweiche <<'EOF'
+# Verwaltungs-App von Energieweiche: nur diese Befehle
+ewadmin ALL=(root) NOPASSWD: /usr/local/sbin/energieweiche-fernwartung evcc-update, /usr/local/sbin/energieweiche-fernwartung status, /usr/local/sbin/energieweiche-fernwartung netbird-update
+EOF
+  chmod 440 /etc/sudoers.d/energieweiche
+  visudo -cf /etc/sudoers.d/energieweiche >/dev/null || { rm -f /etc/sudoers.d/energieweiche; die "sudoers-Datei ungueltig"; }
+  log "Admin-Zugang eingerichtet (Benutzer ewadmin, nur per SSH-Schluessel)."
+}
+
+cmd_admin_zugang_entfernen() {
+  need_root
+  rm -f /etc/sudoers.d/energieweiche
+  if id ewadmin >/dev/null 2>&1; then userdel -r ewadmin 2>/dev/null || true; fi
+  log "Admin-Zugang entfernt."
+}
+
 # Temporaere Setup-Key-Datei nie liegen lassen, auch bei Abbruch
 trap 'rm -f "${STATE_DIR}/setup-key.tmp"' EXIT
 
@@ -337,6 +398,9 @@ case "${1:-}" in
   an) cmd_an ;;
   netbird-update) cmd_netbird_update ;;
   evcc-installieren) cmd_evcc_installieren ;;
+  evcc-update) cmd_evcc_update ;;
+  admin-zugang) shift; cmd_admin_zugang "$@" ;;
+  admin-zugang-entfernen) cmd_admin_zugang_entfernen ;;
   version) echo "$VERSION" ;;
   *) sed -n '2,25p' "$0"; exit 1 ;;
 esac

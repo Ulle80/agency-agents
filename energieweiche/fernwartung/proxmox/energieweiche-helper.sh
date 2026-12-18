@@ -5,6 +5,7 @@
 #   2) Home Assistant OS als VM (NetBird danach als Add-on, siehe README)
 #   4) eigener NetBird-Server als LXC (Docker + offizielles NetBird-Setup)
 #   5) NetBird + Firewall in einen vorhandenen LXC nachruesten
+#   6) Verwaltungs-App als LXC
 #
 # Aufruf in der Proxmox-Shell (als root):
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Ulle80/agency-agents/main/energieweiche/fernwartung/proxmox/energieweiche-helper.sh)"
@@ -154,6 +155,82 @@ retrofit_lxc() {
   msg "Fertig. Die bisherige Container-Konfiguration liegt (falls geaendert) unter /root/lxc-${ctid}.conf.vor-netbird"
 }
 
+# ---------------------------------------------------------------- Verwaltungs-App LXC
+# Web-App zur gemeinsamen Verwaltung aller evcc-/HA-Geraete. Der Container ist selbst ein
+# NetBird-Teilnehmer in der Gruppe "admins" (eigener Setup-Key mit Auto-Gruppe admins).
+create_admin_app() {
+  local ctid hostname storage tstore bridge tpl conf apppw apppw2 nbhost localip ip
+  ctid="$(ask "" "Container-ID:" "$(pvesh get /cluster/nextid)")"
+  hostname="$(ask "" "Hostname:" "ew-verwaltung")"
+  bridge="$(ask "" "Netzwerk-Bridge:" "vmbr0")"
+  apppw="$(ask_secret "Passwort fuer die Weboberflaeche der App (mind. 10 Zeichen):")"
+  apppw2="$(ask_secret "Passwort wiederholen:")"
+  [ "$apppw" = "$apppw2" ] || fail "Passwoerter stimmen nicht ueberein."
+  [ "${#apppw}" -ge 10 ] || fail "Passwort zu kurz."
+  NB_KEY="$(ask_secret "NetBird Setup-Key mit Auto-Gruppe 'admins' (NICHT kunden-geraete):")"
+  [ -n "$NB_KEY" ] || fail "Ohne Setup-Key erreicht die App die Geraete nicht."
+  NB_URL="$(ask "" "NetBird Management-URL:" "https://api.netbird.io:443")"
+  localip="$(ask "" "Laeuft der NetBird-Server im selben Netz? Dann seine lokale IP (sonst leer lassen):" "")"
+  storage="$(pick_storage rootdir)"
+  tstore="$(pick_storage vztmpl)"
+
+  pveam update >/dev/null
+  tpl="$(pveam available --section system | awk '{print $2}' | grep -E '^debian-13-standard_.*amd64' | sort -V | tail -1)"
+  [ -n "$tpl" ] || fail "Kein Debian-13-Template gefunden."
+  pveam list "$tstore" | grep -q "$tpl" || pveam download "$tstore" "$tpl"
+
+  msg "Erstelle Container ${ctid} (${hostname}) ..."
+  pct create "$ctid" "${tstore}:vztmpl/${tpl}" \
+    --hostname "$hostname" --memory 512 --swap 256 --cores 1 \
+    --rootfs "${storage}:4" \
+    --net0 "name=eth0,bridge=${bridge},ip=dhcp,firewall=0" \
+    --unprivileged 1 --features nesting=1 --onboot 1 \
+    --tags "energieweiche;verwaltung" --description "Energieweiche Verwaltungs-App (evcc/HA ueber NetBird)"
+  conf="/etc/pve/lxc/${ctid}.conf"
+  {
+    echo "lxc.cgroup2.devices.allow: c 10:200 rwm"
+    echo "lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file"
+  } >> "$conf"
+  pct start "$ctid"
+  for _ in $(seq 1 30); do pct exec "$ctid" -- bash -c 'getent hosts deb.debian.org >/dev/null' && break; sleep 2; done
+
+  nbhost="$(echo "$NB_URL" | sed -E 's#^[a-zA-Z]+://##; s#[:/].*$##')"
+  [ -n "$localip" ] && pct exec "$ctid" -- bash -c "echo '${localip} ${nbhost}' >> /etc/hosts"
+
+  msg "Installiere App und NetBird ..."
+  pct exec "$ctid" -- bash -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 openssh-client curl ca-certificates nftables >/dev/null"
+  pct exec "$ctid" -- bash -c "curl -fsSL '${RAW_BASE}/geraet/energieweiche-fernwartung' -o /usr/local/sbin/energieweiche-fernwartung && chmod 755 /usr/local/sbin/energieweiche-fernwartung"
+  pct exec "$ctid" -- energieweiche-fernwartung installieren --admin
+  pct exec "$ctid" -- env NB_SETUP_KEY="$NB_KEY" NB_MANAGEMENT_URL="$NB_URL" NB_HOSTNAME="$hostname" \
+    energieweiche-fernwartung registrieren || msg "NetBird-Anmeldung fehlgeschlagen, spaeter: pct exec ${ctid} -- energieweiche-fernwartung registrieren --setup-key <KEY>"
+
+  local app_base="${RAW_BASE%/fernwartung}/verwaltung"
+  pct exec "$ctid" -- bash -c "mkdir -p /opt/energieweiche-verwaltung/static /var/lib/energieweiche-verwaltung && \
+    curl -fsSL '${app_base}/app.py' -o /opt/energieweiche-verwaltung/app.py && \
+    curl -fsSL '${app_base}/static/index.html' -o /opt/energieweiche-verwaltung/static/index.html"
+  # Passwort per Datei uebergeben, nicht ueber die Kommandozeile
+  printf 'EW_PASSWORT=%s\nEW_LISTEN=0.0.0.0\nEW_PORT=8800\nEW_DATEN=/var/lib/energieweiche-verwaltung\n' "$apppw" \
+    | pct exec "$ctid" -- bash -c "umask 077; cat > /etc/energieweiche-verwaltung.env"
+  pct exec "$ctid" -- bash -c "cat > /etc/systemd/system/energieweiche-verwaltung.service <<'EOF'
+[Unit]
+Description=Energieweiche Verwaltungs-App
+After=network-online.target netbird.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/energieweiche-verwaltung.env
+ExecStart=/usr/bin/python3 /opt/energieweiche-verwaltung/app.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload && systemctl enable --now energieweiche-verwaltung"
+  ip="$(pct exec "$ctid" -- hostname -I | awk '{print $1}')"
+  msg "Fertig. App im Heimnetz: http://${ip}:8800"
+}
+
 # ---------------------------------------------------------------- NetBird-Server LXC
 # Offizielles NetBird-Selbsthosting (getting-started.sh: Traefik + netbird-server + Dashboard)
 # in einem Debian-LXC mit Docker. NetBird braucht eine Domain mit gueltigem Zertifikat. Zwei Wege:
@@ -272,12 +349,13 @@ create_haos_vm() {
   msg "Danach NetBird-Add-on einrichten, siehe README Abschnitt 'Home Assistant'."
 }
 
-choice="$(whiptail --title "$TITLE" --menu "Was soll angelegt werden?" 16 74 5 \
+choice="$(whiptail --title "$TITLE" --menu "Was soll angelegt werden?" 17 74 6 \
   "1" "evcc im LXC-Container + NetBird" \
   "2" "Home Assistant OS als VM" \
   "3" "evcc-LXC und HAOS-VM" \
   "4" "Eigener NetBird-Server als LXC (statt NetBird Cloud)" \
-  "5" "NetBird in vorhandenen LXC nachruesten (z. B. evcc)" 3>&1 1>&2 2>&3)" || exit 1
+  "5" "NetBird in vorhandenen LXC nachruesten (z. B. evcc)" \
+  "6" "Verwaltungs-App (alle evcc/HA gemeinsam verwalten)" 3>&1 1>&2 2>&3)" || exit 1
 
 case "$choice" in
   1) create_evcc_lxc ;;
@@ -285,4 +363,5 @@ case "$choice" in
   3) create_evcc_lxc; create_haos_vm ;;
   4) create_netbird_server ;;
   5) retrofit_lxc ;;
+  6) create_admin_app ;;
 esac

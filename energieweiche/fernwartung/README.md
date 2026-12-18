@@ -141,8 +141,11 @@ docker compose -f compose-homeassistant.yaml up -d
 - NetBird-Server: Das offizielle Setup läuft unbeaufsichtigt durch und startet alle Container. Die Umstellung auf die DuckDNS-Challenge ergibt eine gültige Compose-Konfiguration. Ein echtes Zertifikat und die Anmeldung waren in der Testumgebung nicht möglich, weil der Server dort keinen Internetzugang hatte.
 - Die Anmeldung bei NetBird selbst war in der Testumgebung nicht möglich, weil dort kein Zugang zum NetBird-Server bestand.
 
+## Verwaltungs-App
+
+Alle Geräte gemeinsam verwalten (evcc und Home Assistant, Bulk-Aktionen): siehe [`../verwaltung/README.md`](../verwaltung/README.md), Installation über Menüpunkt **6** im Proxmox-Helper.
+
 ## Nächste Schritte
 
 - Eigener NetBird-Server auf einem VPS (Domain z. B. `vpn.energieweiche.de`).
-- Verwaltungs-Dashboard: Liste aller Kundengeräte mit Online-Status, evcc-/HA-Version, Update- und Backup-Knopf (über die evcc- und HA-Schnittstellen im VPN).
 - Vertragsvorlage: AVV und Einwilligung zur Fernwartung.

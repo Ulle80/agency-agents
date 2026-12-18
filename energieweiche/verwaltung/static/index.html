@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Energieweiche Verwaltung</title>
+<style>
+  :root {
+    --petrol: #0F4C5C; --orange: #E07A2E; --orange-tief: #AD5218; --leinen: #F6F4EF;
+    --nacht: #14232A; --nebel: #DCEAE8; --schiefer: #5B6B70; --ok: #2E7D4F; --fehler: #B3261E;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--leinen); color: var(--nacht); }
+  header { background: var(--petrol); color: #fff; padding: 14px 24px; display: flex; align-items: center; gap: 16px; }
+  header h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header .sub { opacity: .75; font-size: 13px; }
+  header .spacer { flex: 1; }
+  main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 60px; }
+  button, select, input, textarea { font: inherit; }
+  button { border: 1px solid var(--petrol); background: #fff; color: var(--petrol); padding: 7px 14px; border-radius: 6px; cursor: pointer; }
+  button.primary { background: var(--orange); border-color: var(--orange); color: var(--nacht); font-weight: 600; }
+  button.light { background: transparent; color: #fff; border-color: rgba(255,255,255,.5); }
+  button.small { padding: 3px 9px; font-size: 13px; }
+  button:disabled { opacity: .5; cursor: wait; }
+  input, select, textarea { border: 1px solid #b9c6c8; border-radius: 6px; padding: 7px 9px; background: #fff; }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
+  .card { background: #fff; border-radius: 10px; box-shadow: 0 1px 3px rgba(20,35,42,.08); padding: 16px 18px; margin-bottom: 18px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: .4px; color: var(--schiefer); font-weight: 600; padding: 8px; border-bottom: 2px solid var(--nebel); }
+  td { padding: 9px 8px; border-bottom: 1px solid var(--nebel); vertical-align: top; }
+  tr:hover td { background: #fafcfc; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: #c5cfd1; }
+  .dot.on { background: var(--ok); }
+  .muted { color: var(--schiefer); font-size: 13px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--nebel); color: var(--petrol); margin: 1px 2px 1px 0; }
+  .badge.warn { background: #FBE6D6; color: var(--orange-tief); }
+  .badge.err { background: #F6DAD8; color: var(--fehler); }
+  h2 { font-size: 15px; margin: 0 0 12px; color: var(--petrol); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; align-items: end; }
+  label { display: block; font-size: 13px; color: var(--schiefer); margin-bottom: 4px; }
+  .log td { font-size: 13px; }
+  .ok { color: var(--ok); } .bad { color: var(--fehler); }
+  dialog { border: none; border-radius: 12px; padding: 22px; max-width: 520px; width: 92%; box-shadow: 0 10px 40px rgba(0,0,0,.25); }
+  dialog::backdrop { background: rgba(20,35,42,.45); }
+  dialog h3 { margin: 0 0 12px; color: var(--petrol); }
+  dialog .row { margin-bottom: 12px; }
+  dialog input, dialog textarea { width: 100%; }
+  code.key { display: block; word-break: break-all; background: var(--nebel); padding: 8px; border-radius: 6px; font-size: 12px; }
+  #login { max-width: 360px; margin: 12vh auto; }
+  .hidden { display: none !important; }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: var(--nacht); color: #fff; padding: 10px 16px; border-radius: 8px; max-width: 420px; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Energieweiche Verwaltung</h1><div class="sub">evcc und Home Assistant über NetBird</div></div>
+  <div class="spacer"></div>
+  <button class="light" id="btnEinstellungen">Einstellungen</button>
+</header>
+
+<main>
+  <div id="login" class="card hidden">
+    <h2>Anmelden</h2>
+    <div class="row"><input id="pw" type="password" placeholder="Passwort" style="width:100%"></div>
+    <p><button class="primary" id="btnLogin">Anmelden</button> <span id="loginMsg" class="bad"></span></p>
+  </div>
+
+  <div id="app" class="hidden">
+    <div class="bar">
+      <button class="primary" id="btnSync">Geräte aus NetBird holen</button>
+      <button id="btnRefresh">Status aktualisieren</button>
+      <button id="btnAdd">Gerät manuell hinzufügen</button>
+      <span class="muted" id="info"></span>
+    </div>
+
+    <div class="card">
+      <table>
+        <thead><tr>
+          <th style="width:28px"><input type="checkbox" id="all"></th>
+          <th>Gerät</th><th>evcc</th><th>Home Assistant</th><th>Zuletzt geprüft</th>
+        </tr></thead>
+        <tbody id="rows"><tr><td colspan="5" class="muted">Noch keine Geräte. Erst die Einstellungen ausfüllen, dann „Geräte aus NetBird holen“.</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Aktion für ausgewählte Geräte (<span id="selCount">0</span>)</h2>
+      <div class="grid">
+        <div>
+          <label for="aktion">Aktion</label>
+          <select id="aktion" style="width:100%">
+            <optgroup label="evcc">
+              <option value="evcc_set">Einstellung setzen</option>
+              <option value="evcc_lp_mode">Lademodus aller Ladepunkte</option>
+              <option value="evcc_backup">Datenbank sichern</option>
+              <option value="evcc_update">evcc aktualisieren (SSH)</option>
+            </optgroup>
+            <optgroup label="Home Assistant">
+              <option value="ha_backup">Backup anlegen</option>
+              <option value="ha_update">Updates einspielen</option>
+              <option value="ha_restart">Neu starten</option>
+              <option value="ha_service">Dienst aufrufen</option>
+            </optgroup>
+          </select>
+        </div>
+        <div data-for="evcc_set"><label>Einstellung</label><select id="setKey" style="width:100%"></select></div>
+        <div data-for="evcc_set"><label>Wert <span id="setUnit" class="muted"></span></label><input id="setVal" style="width:100%"></div>
+        <div data-for="evcc_lp_mode"><label>Modus</label>
+          <select id="lpMode" style="width:100%"><option value="smart">Smart (PV/Preis)</option><option value="now">Schnell</option><option value="off">Aus</option><option value="pv">PV (ältere evcc)</option><option value="minpv">Min+PV (ältere evcc)</option></select></div>
+        <div data-for="ha_update"><label>Was</label>
+          <select id="haTarget" style="width:100%"><option value="core">Home Assistant Core</option><option value="os">Betriebssystem</option><option value="supervisor">Supervisor</option><option value="alle">Alle offenen Updates (inkl. Add-ons)</option></select></div>
+        <div data-for="ha_service"><label>Dienst (domain.service)</label><input id="svc" placeholder="automation.reload" style="width:100%"></div>
+        <div data-for="ha_service"><label>Daten (JSON, optional)</label><input id="svcData" placeholder='{"entity_id": "switch.wallbox"}' style="width:100%"></div>
+        <div><button class="primary" id="btnRun" style="width:100%">Ausführen</button></div>
+      </div>
+      <p class="muted" id="hint" style="margin:10px 0 0"></p>
+    </div>
+
+    <div class="card log">
+      <h2>Protokoll</h2>
+      <table><tbody id="log"><tr><td class="muted">Noch keine Aktionen.</td></tr></tbody></table>
+    </div>
+  </div>
+</main>
+
+<dialog id="dlgEinst">
+  <h3>Einstellungen</h3>
+  <div class="row"><label>NetBird-Management (Dashboard-Adresse)</label><input id="nbUrl" placeholder="https://xxxx.myfritz.net"></div>
+  <div class="row"><label>NetBird-Zugriffstoken (Dashboard → Team → Service Users oder eigenes Profil → Personal Access Token)</label><input id="nbToken" type="password" placeholder="leer lassen = unverändert"></div>
+  <p class="muted">Geräte werden aus der NetBird-Gruppe <b id="grp"></b> übernommen.</p>
+  <div class="row"><label>Öffentlicher SSH-Schlüssel dieser App (für evcc-Updates auf den Geräten hinterlegen)</label><code class="key" id="sshKey"></code></div>
+  <p><button class="primary" id="btnSave">Speichern</button> <button id="btnClose1">Schließen</button></p>
+</dialog>
+
+<dialog id="dlgVerb">
+  <h3 id="vTitle"></h3>
+  <p class="muted" id="vText"></p>
+  <div class="row"><input id="vInput" type="password"></div>
+  <p><button class="primary" id="vOk">Verbinden</button> <button id="vCancel">Abbrechen</button> <span id="vMsg" class="bad"></span></p>
+</dialog>
+
+<dialog id="dlgAdd">
+  <h3>Gerät manuell hinzufügen</h3>
+  <div class="row"><label>Name</label><input id="addName" placeholder="kunde-mustermann-evcc"></div>
+  <div class="row"><label>IP (NetBird-Adresse)</label><input id="addIp" placeholder="100.x.y.z"></div>
+  <p><button class="primary" id="addOk">Hinzufügen</button> <button id="addCancel">Abbrechen</button></p>
+</dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+let geraete = [], evccSettings = {};
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json', 'X-EW': '1'}, body: JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) { showLogin(); throw new Error('nicht angemeldet'); }
+  if (!r.ok) throw new Error(data.fehler || ('Fehler ' + r.status));
+  return data;
+}
+function toast(msg) {
+  const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg;
+  document.body.appendChild(t); setTimeout(() => t.remove(), 4500);
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function busy(btn, fn) {
+  btn.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message); } finally { btn.disabled = false; }
+}
+function showLogin() { $('#login').classList.remove('hidden'); $('#app').classList.add('hidden'); }
+
+async function start() {
+  try {
+    const s = await api('/api/einstellungen');
+    evccSettings = s.evcc_settings;
+    $('#setKey').innerHTML = Object.entries(evccSettings).map(([k, v]) => `<option value="${k}">${esc(v[0])}</option>`).join('');
+    updateForm();
+    $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
+    await load();
+  } catch (e) { /* Login-Maske ist sichtbar */ }
+}
+async function load() {
+  geraete = await api('/api/geraete');
+  render();
+  renderLog(await api('/api/protokoll'));
+}
+function evccCell(g) {
+  const e = g.status.evcc;
+  if (!e) return '<span class="muted">–</span>';
+  let h = `<b>${esc(e.version)}</b>`;
+  if (e.update) h += ` <span class="badge warn">Update ${esc(e.update)}</span>`;
+  if (e.titel) h += `<div class="muted">${esc(e.titel)}</div>`;
+  h += `<div class="muted">${e.ladepunkte} Ladepunkt(e)${e.modi.length ? ' · ' + e.modi.map(esc).join(', ') : ''}</div>`;
+  if (!e.verbunden) h += `<button class="small" data-verb="evcc" data-name="${esc(g.name)}">Mit Passwort verbinden</button>`;
+  return h;
+}
+function haCell(g) {
+  const h = g.status.ha;
+  if (!h) return '<span class="muted">–</span>';
+  if (!h.verbunden) return `<span class="muted">gefunden</span><br><button class="small" data-verb="ha" data-name="${esc(g.name)}">Token eintragen</button>`;
+  if (h.fehler) return `<span class="badge err">${esc(h.fehler)}</span>`;
+  let out = `<b>${esc(h.version)}</b>`;
+  (h.updates || []).forEach(u => out += `<div><span class="badge warn">${esc(u.titel)} ${esc(u.von)} → ${esc(u.nach)}</span></div>`);
+  if (!(h.updates || []).length) out += ' <span class="badge">aktuell</span>';
+  return out;
+}
+function render() {
+  if (!geraete.length) return;
+  $('#rows').innerHTML = geraete.map(g => `
+    <tr>
+      <td><input type="checkbox" class="sel" value="${esc(g.name)}"></td>
+      <td><span class="dot ${g.online ? 'on' : ''}"></span><b>${esc(g.name)}</b>
+          <div class="muted">${esc(g.ip)}${g.manuell ? ' · manuell' : ''}</div></td>
+      <td>${evccCell(g)}</td>
+      <td>${haCell(g)}</td>
+      <td class="muted">${esc(g.status.geprueft || '–')}</td>
+    </tr>`).join('');
+  $('#info').textContent = `${geraete.length} Gerät(e), ${geraete.filter(g => g.online).length} online`;
+  updateSel();
+}
+function renderLog(entries) {
+  if (!entries.length) return;
+  $('#log').innerHTML = entries.slice(0, 60).map(e => `
+    <tr><td class="muted" style="width:120px">${esc(e.zeit)}</td><td style="width:200px"><b>${esc(e.geraet)}</b></td>
+    <td style="width:150px">${esc(e.aktion)}</td><td class="${e.ok ? 'ok' : 'bad'}">${e.ok ? '✓' : '✗'} ${esc(e.detail)}</td></tr>`).join('');
+}
+function selected() { return [...document.querySelectorAll('.sel:checked')].map(c => c.value); }
+function updateSel() { $('#selCount').textContent = selected().length; }
+
+const hints = {
+  evcc_set: 'Wird sofort auf allen gewählten evcc-Instanzen gesetzt.',
+  evcc_lp_mode: 'Setzt den Lademodus aller Ladepunkte.',
+  evcc_backup: 'Lädt die evcc-Datenbank herunter und legt sie in der App ab (braucht „Mit Passwort verbinden“).',
+  evcc_update: 'Spielt die neueste evcc-Version per SSH ein (Gerät braucht den Admin-Zugang, siehe Anleitung). evcc startet dabei neu.',
+  ha_backup: 'Legt auf jedem Gerät ein Backup an. Kann einige Minuten dauern.',
+  ha_update: 'Startet die Updates; vorher legt HA automatisch ein Backup an. HA startet danach neu.',
+  ha_restart: 'Startet Home Assistant neu.',
+  ha_service: 'Ruft einen beliebigen HA-Dienst auf, z. B. automation.reload.',
+};
+function updateForm() {
+  const a = $('#aktion').value;
+  document.querySelectorAll('[data-for]').forEach(el => el.classList.toggle('hidden', el.dataset.for !== a));
+  const k = $('#setKey').value;
+  $('#setUnit').textContent = evccSettings[k] && evccSettings[k][1] ? '(' + evccSettings[k][1] + ')' : '';
+  $('#hint').textContent = hints[a] || '';
+}
+
+$('#btnLogin').onclick = async () => {
+  try { await api('/api/login', {passwort: $('#pw').value}); $('#loginMsg').textContent = ''; start(); }
+  catch (e) { $('#loginMsg').textContent = e.message; }
+};
+$('#pw').onkeydown = e => { if (e.key === 'Enter') $('#btnLogin').click(); };
+$('#btnSync').onclick = e => busy(e.target, async () => { const r = await api('/api/sync', {}); toast(`${r.anzahl} Gerät(e) aus NetBird übernommen`); await load(); });
+$('#btnRefresh').onclick = e => busy(e.target, async () => { await api('/api/aktualisieren', {}); await load(); });
+$('#all').onchange = e => { document.querySelectorAll('.sel').forEach(c => c.checked = e.target.checked); updateSel(); };
+$('#rows').onchange = updateSel;
+$('#aktion').onchange = updateForm; $('#setKey').onchange = updateForm;
+
+$('#btnRun').onclick = e => busy(e.target, async () => {
+  const names = selected();
+  if (!names.length) throw new Error('Bitte erst Geräte auswählen.');
+  const a = $('#aktion').value; let p = {};
+  if (a === 'evcc_set') p = {key: $('#setKey').value, value: $('#setVal').value};
+  if (a === 'evcc_lp_mode') p = {mode: $('#lpMode').value};
+  if (a === 'ha_update') p = {target: $('#haTarget').value};
+  if (a === 'ha_service') { const [domain, service] = $('#svc').value.split('.'); p = {domain, service, data: $('#svcData').value}; }
+  const label = $('#aktion').selectedOptions[0].textContent;
+  if (!confirm(`„${label}“ auf ${names.length} Gerät(en) ausführen?`)) return;
+  const res = await api('/api/bulk', {geraete: names, aktion: a, parameter: p});
+  toast(`${res.filter(r => r.ok).length} von ${res.length} erfolgreich`);
+  await load();
+});
+
+$('#rows').onclick = e => {
+  const b = e.target.closest('button[data-verb]'); if (!b) return;
+  const typ = b.dataset.verb, name = b.dataset.name;
+  $('#vTitle').textContent = (typ === 'evcc' ? 'evcc verbinden: ' : 'Home Assistant verbinden: ') + name;
+  $('#vText').textContent = typ === 'evcc'
+    ? 'Das Admin-Passwort von evcc wird nur einmal benutzt, um einen API-Schlüssel zu erzeugen. Gespeichert wird nur der Schlüssel.'
+    : 'Langlebiges Zugriffstoken aus Home Assistant: Profil → Sicherheit → Langlebige Zugriffstoken → Token erstellen.';
+  $('#vInput').value = ''; $('#vInput').placeholder = typ === 'evcc' ? 'evcc-Passwort' : 'Token';
+  $('#vMsg').textContent = '';
+  $('#vOk').onclick = () => busy($('#vOk'), async () => {
+    try {
+      const body = typ === 'evcc' ? {name, passwort: $('#vInput').value} : {name, token: $('#vInput').value};
+      await api('/api/verbinden/' + typ, body); $('#dlgVerb').close(); await load();
+    } catch (err) { $('#vMsg').textContent = err.message; }
+  });
+  $('#dlgVerb').showModal();
+};
+$('#vCancel').onclick = () => $('#dlgVerb').close();
+
+$('#btnEinstellungen').onclick = async () => {
+  try {
+    const s = await api('/api/einstellungen');
+    $('#nbUrl').value = s.netbird_url; $('#nbToken').value = '';
+    $('#nbToken').placeholder = s.token_gesetzt ? 'gesetzt, leer lassen = unverändert' : 'Token eintragen';
+    $('#grp').textContent = s.gruppe; $('#sshKey').textContent = s.ssh_pubkey;
+    $('#dlgEinst').showModal();
+  } catch (e) { toast(e.message); }
+};
+$('#btnSave').onclick = e => busy(e.target, async () => {
+  await api('/api/einstellungen', {netbird_url: $('#nbUrl').value, netbird_token: $('#nbToken').value});
+  $('#dlgEinst').close(); toast('Gespeichert');
+});
+$('#btnClose1').onclick = () => $('#dlgEinst').close();
+$('#btnAdd').onclick = () => { $('#addName').value = ''; $('#addIp').value = ''; $('#dlgAdd').showModal(); };
+$('#addCancel').onclick = () => $('#dlgAdd').close();
+$('#addOk').onclick = e => busy(e.target, async () => {
+  await api('/api/geraet', {name: $('#addName').value, ip: $('#addIp').value}); $('#dlgAdd').close(); await load();
+});
+
+showLogin(); start();
+</script>
+</body>
+</html>

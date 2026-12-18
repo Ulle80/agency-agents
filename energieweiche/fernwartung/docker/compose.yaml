@@ -1,0 +1,49 @@
+# Energieweiche Fernwartung: evcc + NetBird fuer NAS (Synology, QNAP, Unraid ...) oder jeden Docker-Host
+#
+# Isolation: evcc teilt sich das Netzwerk NUR mit dem NetBird-Container (network_mode: service:netbird).
+# Ueber das VPN ist damit nur evcc erreichbar, nicht das NAS und nicht das Kundennetz.
+# evcc selbst erreicht Wallbox/Wechselrichter im LAN ganz normal (ausgehend).
+#
+# Start:  cp .env.example .env  (Werte eintragen)  &&  docker compose up -d
+
+services:
+  netbird:
+    image: netbirdio/netbird:${NETBIRD_VERSION:-0.85.2}
+    container_name: ew-netbird
+    hostname: ${GERAETENAME:-kunde-evcc}
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - SYS_RESOURCE
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: 0
+    environment:
+      NB_SETUP_KEY: ${SETUP_KEY:?SETUP_KEY in .env eintragen}
+      NB_MANAGEMENT_URL: ${MANAGEMENT_URL:-https://api.netbird.io:443}
+      NB_HOSTNAME: ${GERAETENAME:-kunde-evcc}
+      NB_DISABLE_SERVER_ROUTES: "true"
+      NB_DISABLE_CLIENT_ROUTES: "true"
+      NB_BLOCK_LAN_ACCESS: "true"
+    volumes:
+      - netbird-state:/var/lib/netbird
+    ports:
+      # Zugriff fuer den Kunden im eigenen LAN (die Ports gehoeren zum gemeinsamen Netzwerk)
+      - "7070:7070"   # evcc Web-Oberflaeche
+      - "8887:8887"   # evcc OCPP (nur bei OCPP-Wallboxen noetig)
+
+  evcc:
+    image: evcc/evcc:${EVCC_VERSION:-latest}
+    container_name: ew-evcc
+    restart: unless-stopped
+    network_mode: service:netbird
+    depends_on:
+      - netbird
+    environment:
+      TZ: Europe/Berlin
+    volumes:
+      - ./evcc-daten:/root/.evcc
+
+volumes:
+  netbird-state:

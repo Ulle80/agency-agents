@@ -52,6 +52,10 @@ Wichtig für Variante A: Hat dein Anschluss **DS-Lite** (keine eigene öffentlic
 
 Wichtig für Variante B: Viele Router blockieren Domains, die auf eine Heimnetz-Adresse zeigen (DNS-Rebind-Schutz). Bei der FRITZ!Box trägst du die Domain unter *Heimnetz → Netzwerk → Netzwerkeinstellungen → DNS-Rebind-Schutz* als Ausnahme ein.
 
+Falls `netbird-server` ständig neu startet und im Protokoll `could not initialize geolocation service ... pkgs.netbird.io ... 0.0.0.0` steht, blockiert ein DNS-Filter (Pi-hole, AdGuard, Router-Filter) die Adresse `pkgs.netbird.io`. Dann `pkgs.netbird.io` dort freigeben oder dem Container einen anderen DNS-Server geben: `pct set <ID> --nameserver 9.9.9.9 && pct reboot <ID>`.
+
+Wenn das Dashboard „Unauthenticated“ meldet, läuft meist `netbird-server` nicht. Das zeigt `pct exec <ID> -- bash -c "cd /opt/netbird && docker compose ps"`. Nach einem Reset hilft außerdem ein privates Browserfenster.
+
 Danach geht es so weiter:
 1. `https://<deine-domain>` öffnen und beim ersten Aufruf das Admin-Konto anlegen.
 2. Gruppen, Policy und Setup-Key wie oben in den Punkten 2 bis 5 einrichten.

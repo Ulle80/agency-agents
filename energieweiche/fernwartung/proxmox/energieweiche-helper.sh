@@ -3,6 +3,7 @@
 # Legt auf einem Proxmox-VE-Host (8.x/9.x) Testsysteme fuer die Fernwartung an:
 #   1) evcc im LXC-Container (Debian 13) + NetBird + Fernwartungs-Firewall
 #   2) Home Assistant OS als VM (NetBird danach als Add-on, siehe README)
+#   4) eigener NetBird-Server als LXC (Docker + offizielles NetBird-Setup)
 #
 # Aufruf in der Proxmox-Shell (als root):
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Ulle80/agency-agents/main/energieweiche/fernwartung/proxmox/energieweiche-helper.sh)"
@@ -101,6 +102,86 @@ create_evcc_lxc() {
   pct exec "$ctid" -- energieweiche-fernwartung status || true
 }
 
+# ---------------------------------------------------------------- NetBird-Server LXC
+# Offizielles NetBird-Selbsthosting (getting-started.sh: Traefik + netbird-server + Dashboard)
+# in einem Debian-LXC mit Docker. NetBird braucht eine Domain mit gueltigem Zertifikat. Zwei Wege:
+#   A) DynDNS + Portfreigabe (TCP 443, UDP 3478): funktioniert im Heimnetz UND von aussen
+#   B) DuckDNS + DNS-Challenge: nur Heimnetz, KEINE Portfreigabe noetig
+create_netbird_server() {
+  local ctid hostname storage tstore bridge tpl conf mode domain email ddtoken ip
+  mode="$(whiptail --title "$TITLE" --menu "Wie soll der NetBird-Server erreichbar sein?" 15 78 2 \
+    "A" "Heimnetz + von aussen (DynDNS, Portfreigabe 443/TCP + 3478/UDP)" \
+    "B" "Nur Heimnetz, ohne Portfreigabe (kostenlose DuckDNS-Domain)" 3>&1 1>&2 2>&3)" || exit 1
+  ctid="$(ask "" "Container-ID:" "$(pvesh get /cluster/nextid)")"
+  hostname="$(ask "" "Hostname:" "netbird-server")"
+  bridge="$(ask "" "Netzwerk-Bridge:" "vmbr0")"
+  if [ "$mode" = "A" ]; then
+    domain="$(ask "" "Domain des Servers (DynDNS-Name, zeigt auf deine oeffentliche IP), z. B. vpn.meinname.myfritz.net:" "")"
+  else
+    domain="$(ask "" "DuckDNS-Subdomain (nur der Teil vor .duckdns.org):" "energieweiche-test")"
+    domain="${domain%.duckdns.org}.duckdns.org"
+    ddtoken="$(ask_secret "DuckDNS-Token (steht auf duckdns.org nach dem Login):")"
+    [ -n "$ddtoken" ] || fail "Ohne DuckDNS-Token geht Variante B nicht."
+  fi
+  [ -n "$domain" ] || fail "Ohne Domain kein NetBird-Server."
+  email="$(ask "" "E-Mail fuer Let's Encrypt (Zertifikats-Hinweise):" "")"
+  [ -n "$email" ] || fail "Let's Encrypt braucht eine E-Mail-Adresse."
+  storage="$(pick_storage rootdir)"
+  tstore="$(pick_storage vztmpl)"
+
+  msg "Suche aktuelles Debian-13-Template ..."
+  pveam update >/dev/null
+  tpl="$(pveam available --section system | awk '{print $2}' | grep -E '^debian-13-standard_.*amd64' | sort -V | tail -1)"
+  [ -n "$tpl" ] || fail "Kein Debian-13-Template gefunden."
+  pveam list "$tstore" | grep -q "$tpl" || pveam download "$tstore" "$tpl"
+
+  msg "Erstelle Container ${ctid} (${hostname}) ..."
+  pct create "$ctid" "${tstore}:vztmpl/${tpl}" \
+    --hostname "$hostname" --memory 2048 --swap 512 --cores 2 \
+    --rootfs "${storage}:10" \
+    --net0 "name=eth0,bridge=${bridge},ip=dhcp,firewall=0" \
+    --unprivileged 1 --features nesting=1,keyctl=1 --onboot 1 \
+    --tags "energieweiche;netbird" --description "Energieweiche: NetBird-Server (${domain})"
+  pct start "$ctid"
+  msg "Warte auf Netzwerk im Container ..."
+  for _ in $(seq 1 30); do
+    pct exec "$ctid" -- bash -c 'getent hosts deb.debian.org >/dev/null' && break
+    sleep 2
+  done
+  ip="$(pct exec "$ctid" -- hostname -I | awk '{print $1}')"
+
+  if [ "$mode" = "B" ]; then
+    msg "Setze ${domain} auf die Heimnetz-Adresse ${ip} ..."
+    local sub="${domain%.duckdns.org}" res
+    res="$(curl -fsS "https://www.duckdns.org/update?domains=${sub}&token=${ddtoken}&ip=${ip}" || true)"
+    [ "$res" = "OK" ] || fail "DuckDNS-Aktualisierung fehlgeschlagen (Antwort: ${res:-keine}). Subdomain und Token pruefen."
+  fi
+
+  msg "Installiere Docker (offizielles Skript von get.docker.com) ..."
+  pct exec "$ctid" -- bash -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates jq openssl iproute2 >/dev/null"
+  pct exec "$ctid" -- bash -c "curl -fsSL https://get.docker.com | sh >/dev/null"
+
+  msg "Installiere NetBird-Server (offizielles getting-started.sh) ..."
+  pct exec "$ctid" -- bash -c "mkdir -p /opt/netbird && cd /opt/netbird && curl -fsSL -o getting-started.sh https://github.com/netbirdio/netbird/releases/latest/download/getting-started.sh"
+  pct exec "$ctid" -- env NETBIRD_DOMAIN="$domain" NETBIRD_LETSENCRYPT_EMAIL="$email" NETBIRD_NON_INTERACTIVE=true \
+    bash -c "cd /opt/netbird && bash getting-started.sh </dev/null" || msg "Hinweis: Das Skript meldete einen Fehler, siehe Ausgabe oben."
+
+  if [ "$mode" = "B" ]; then
+    msg "Stelle Zertifikat auf DNS-Challenge (DuckDNS) um ..."
+    pct exec "$ctid" -- bash -c "cd /opt/netbird && \
+      sed -i 's#\"--certificatesresolvers.letsencrypt.acme.tlschallenge=true\"#\"--certificatesresolvers.letsencrypt.acme.dnschallenge=true\"\n      - \"--certificatesresolvers.letsencrypt.acme.dnschallenge.provider=duckdns\"#' docker-compose.yml && \
+      printf 'services:\n  traefik:\n    environment:\n      DUCKDNS_TOKEN: \"%s\"\n' '${ddtoken}' > docker-compose.override.yml && \
+      chmod 600 docker-compose.override.yml && \
+      docker compose up -d --force-recreate traefik"
+    msg "Das Zertifikat kommt in 1-2 Minuten. Im Router ggf. DNS-Rebind-Schutz fuer ${domain} ausnehmen (FRITZ!Box: Heimnetz > Netzwerk > Netzwerkeinstellungen)."
+  else
+    msg "Portfreigaben im Router auf ${ip} einrichten: TCP 443 und UDP 3478. Ohne diese gibt es kein Zertifikat."
+  fi
+
+  msg "Fertig. Dashboard: https://${domain}  (beim ersten Aufruf Admin-Konto anlegen)"
+  msg "Management-URL fuer Geraete: https://${domain}:443"
+}
+
 # ---------------------------------------------------------------- HAOS VM
 create_haos_vm() {
   local vmid name storage bridge mem disk ver url tmp
@@ -136,13 +217,15 @@ create_haos_vm() {
   msg "Danach NetBird-Add-on einrichten, siehe README Abschnitt 'Home Assistant'."
 }
 
-choice="$(whiptail --title "$TITLE" --menu "Was soll angelegt werden?" 14 70 3 \
-  "1" "evcc im LXC-Container + NetBird (empfohlen)" \
+choice="$(whiptail --title "$TITLE" --menu "Was soll angelegt werden?" 15 74 4 \
+  "1" "evcc im LXC-Container + NetBird" \
   "2" "Home Assistant OS als VM" \
-  "3" "Beides" 3>&1 1>&2 2>&3)" || exit 1
+  "3" "evcc-LXC und HAOS-VM" \
+  "4" "Eigener NetBird-Server als LXC (statt NetBird Cloud)" 3>&1 1>&2 2>&3)" || exit 1
 
 case "$choice" in
   1) create_evcc_lxc ;;
   2) create_haos_vm ;;
   3) create_evcc_lxc; create_haos_vm ;;
+  4) create_netbird_server ;;
 esac

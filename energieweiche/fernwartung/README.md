@@ -33,6 +33,33 @@ Für den Test reicht der kostenlose Cloud-Plan. Später läuft derselbe Aufbau a
 5. **Setup Keys → Create:** Auto-Gruppe `kunden-geraete`, Ablauf z. B. 7 Tage. Für echte Kunden pro Gerät einen eigenen Einmal-Key.
 6. NetBird-Client auf deinem Windows-Rechner installieren, anmelden und das Gerät im Dashboard der Gruppe `admins` zuordnen.
 
+### Alternative: eigener NetBird-Server auf Proxmox
+
+Statt der Cloud kann der NetBird-Server als LXC auf deinem Proxmox laufen. Das geht über Menüpunkt **4** im Proxmox-Helper (siehe Schritt 2b). Er installiert Docker und das offizielle NetBird-Setup (Traefik, NetBird-Server, Dashboard). Der Container bekommt 2 Kerne, 2 GB RAM und 10 GB Speicher.
+
+NetBird braucht immer eine **Domain mit gültigem Zertifikat**, eine nackte IP-Adresse reicht nicht. Deshalb fragt das Skript, welche von zwei Varianten du willst:
+
+| | A: Heimnetz + von außen | B: nur Heimnetz |
+|---|---|---|
+| Wofür | Testgeräte auch außerhalb, z. B. bei Familie | Pi und Proxmox im eigenen Netz |
+| Domain | DynDNS-Name, der auf deine öffentliche IP zeigt (MyFRITZ!, DuckDNS, DynDNS des Providers) | kostenlose Subdomain bei [duckdns.org](https://www.duckdns.org). Das Skript stellt sie auf die Heimnetz-IP des Containers |
+| Router | Portfreigabe auf den Container: **TCP 443** und **UDP 3478** | keine Portfreigabe |
+| Zertifikat | Let's Encrypt über Port 443 | Let's Encrypt über DNS-Challenge (DuckDNS-Token) |
+
+So richtest du die Portfreigabe bei einer FRITZ!Box ein (Variante A): *Internet → Freigaben → Portfreigaben → Gerät für Freigaben hinzufügen*. Dort den NetBird-Container wählen und zwei Freigaben anlegen: TCP 443 und UDP 3478. Für den DynDNS-Namen trägst du unter *Internet → Freigaben → DynDNS* deinen Anbieter ein oder nutzt die MyFRITZ!-Adresse.
+
+Wichtig für Variante A: Hat dein Anschluss **DS-Lite** (keine eigene öffentliche IPv4-Adresse, häufig bei Kabel und Glasfaser), sind Portfreigaben über IPv4 nicht möglich. Dann nimm Variante B oder später den VPS.
+
+Wichtig für Variante B: Viele Router blockieren Domains, die auf eine Heimnetz-Adresse zeigen (DNS-Rebind-Schutz). Bei der FRITZ!Box trägst du die Domain unter *Heimnetz → Netzwerk → Netzwerkeinstellungen → DNS-Rebind-Schutz* als Ausnahme ein.
+
+Danach geht es so weiter:
+1. `https://<deine-domain>` öffnen und beim ersten Aufruf das Admin-Konto anlegen.
+2. Gruppen, Policy und Setup-Key wie oben in den Punkten 2 bis 5 einrichten.
+3. Als Management-URL überall `https://<deine-domain>:443` eintragen: in `energieweiche.txt` (Pi), im Proxmox-Helper, in der `.env` (Docker) und im HA-Add-on (`management_url` und `admin_url`).
+4. Den NetBird-Client auf deinem Rechner mit derselben URL verbinden (in den Client-Einstellungen *Management URL* ändern).
+
+Für echte Kunden später lieber einen kleinen VPS nutzen. Er hat eine feste IP, und dein Heimnetz ist dann nicht der Knotenpunkt.
+
 ## Schritt 2a: Raspberry Pi
 
 1. Image `energieweiche-evcc-rpi-<version>.img.xz` mit dem Raspberry Pi Imager flashen (*Eigenes Image verwenden*).
@@ -63,6 +90,7 @@ EW_REF=claude/project-thread-rcr1yn bash -c "$(curl -fsSL https://raw.githubuser
 Das Menü bietet:
 - **evcc im LXC** (Debian 13, unprivilegiert, TUN freigegeben). Es installiert evcc aus dem offiziellen APT-Repo und richtet Fernwartung und Firewall ein. Gibst du einen Setup-Key ein, meldet es den Container auch gleich an.
 - **Home Assistant OS als VM** (UEFI, lädt das offizielle HAOS-Image). NetBird kommt danach als Add-on dazu, siehe unten.
+- **Eigener NetBird-Server als LXC**, siehe oben „Alternative: eigener NetBird-Server auf Proxmox“.
 
 ## Schritt 2c: NAS / Docker
 
@@ -91,6 +119,7 @@ docker compose -f compose-homeassistant.yaml up -d
 - Docker-Paket: evcc läuft im Netzwerk des NetBird-Containers und ist im LAN auf Port 7070 erreichbar, IP-Forwarding ist aus.
 - Pi-Image: wird gebaut, Inhalt geprüft. Der Start auf echter Hardware steht noch aus, das ist dein Test.
 - Proxmox-Helper: Syntax geprüft (ShellCheck). Ein echter Proxmox-Lauf steht noch aus.
+- NetBird-Server: Das offizielle Setup läuft unbeaufsichtigt durch und startet alle Container. Die Umstellung auf die DuckDNS-Challenge ergibt eine gültige Compose-Konfiguration. Ein echtes Zertifikat und die Anmeldung waren in der Testumgebung nicht möglich, weil der Server dort keinen Internetzugang hatte.
 - Die Anmeldung bei NetBird selbst war in der Testumgebung nicht möglich, weil dort kein Zugang zum NetBird-Server bestand.
 
 ## Nächste Schritte

@@ -10,6 +10,8 @@
 # Anderen Git-Stand verwenden: EW_REF=<branch> voranstellen.
 
 set -euo pipefail
+# Locale, die es in jedem Container gibt (pct exec reicht LANG des Hosts weiter)
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
 EW_REF="${EW_REF:-main}"
 RAW_BASE="https://raw.githubusercontent.com/Ulle80/agency-agents/${EW_REF}/energieweiche/fernwartung"

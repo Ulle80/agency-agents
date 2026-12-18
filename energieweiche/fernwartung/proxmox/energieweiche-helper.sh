@@ -125,6 +125,8 @@ create_netbird_server() {
     ddtoken="$(ask_secret "DuckDNS-Token (steht auf duckdns.org nach dem Login):")"
     [ -n "$ddtoken" ] || fail "Ohne DuckDNS-Token geht Variante B nicht."
   fi
+  # nur den Namen behalten: https://, Pfad, Port und Leerzeichen entfernen
+  domain="$(echo "$domain" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##; s#:[0-9]+$##; s#[[:space:]]##g')"
   [ -n "$domain" ] || fail "Ohne Domain kein NetBird-Server."
   email="$(ask "" "E-Mail fuer Let's Encrypt (Zertifikats-Hinweise):" "")"
   [ -n "$email" ] || fail "Let's Encrypt braucht eine E-Mail-Adresse."
@@ -166,7 +168,8 @@ create_netbird_server() {
   msg "Installiere NetBird-Server (offizielles getting-started.sh) ..."
   pct exec "$ctid" -- bash -c "mkdir -p /opt/netbird && cd /opt/netbird && curl -fsSL -o getting-started.sh https://github.com/netbirdio/netbird/releases/latest/download/getting-started.sh"
   pct exec "$ctid" -- env NETBIRD_DOMAIN="$domain" NETBIRD_LETSENCRYPT_EMAIL="$email" NETBIRD_NON_INTERACTIVE=true \
-    bash -c "cd /opt/netbird && bash getting-started.sh </dev/null" || msg "Hinweis: Das Skript meldete einen Fehler, siehe Ausgabe oben."
+    bash -c "cd /opt/netbird && bash getting-started.sh </dev/null >install.log 2>&1; rc=\$?; tail -n 25 install.log; exit \$rc" \
+    || fail "NetBird-Setup fehlgeschlagen, ganzes Protokoll: pct exec ${ctid} -- cat /opt/netbird/install.log"
 
   if [ "$mode" = "B" ]; then
     msg "Stelle Zertifikat auf DNS-Challenge (DuckDNS) um ..."

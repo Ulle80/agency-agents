@@ -97,6 +97,19 @@ Das Menü bietet:
 - **Home Assistant OS als VM** (UEFI, lädt das offizielle HAOS-Image). NetBird kommt danach als Add-on dazu, siehe unten.
 - **Eigener NetBird-Server als LXC**, siehe oben „Alternative: eigener NetBird-Server auf Proxmox“.
 
+## Nachrüsten: vorhandener Proxmox mit evcc-LXC und Home-Assistant-VM
+
+**evcc-LXC:** Proxmox-Helper starten, Menüpunkt **5 „NetBird in vorhandenen LXC nachrüsten“**. Das Skript
+- fragt, welcher Container, den Namen im Dashboard, den Setup-Key und die Management-URL,
+- gibt bei Bedarf das TUN-Gerät frei (der Container startet dann einmal neu; die alte Konfiguration wird unter `/root/lxc-<ID>.conf.vor-netbird` gesichert),
+- trägt auf Wunsch die lokale IP des NetBird-Servers ein (wenn der Server im selben Netz steht),
+- installiert NetBird und die Firewall und meldet den Container an.
+evcc selbst bleibt unverändert. Voraussetzung ist ein Debian- oder Ubuntu-Container (so sind z. B. die evcc-LXC der Proxmox-Community-Skripte aufgebaut).
+
+**Home-Assistant-VM (HAOS):** NetBird läuft dort als Add-on, siehe Abschnitt „Home Assistant OS“ unten. Mit eigenem Server zusätzlich `management_url: https://<domain>:443` und `admin_url: https://<domain>` setzen.
+
+**Server im selben Heimnetz:** Wenn Geräte die MyFRITZ!-Adresse im Heimnetz nicht auflösen können, am besten im eigenen DNS (z. B. Pi-hole: *Local DNS → DNS Records*, AdGuard Home: *DNS-Umschreibungen*) einen Eintrag `<domain> → <lokale IP des NetBird-Servers>` anlegen. Dann gilt das für alle Geräte, auch für die HA-VM.
+
 ## Schritt 2c: NAS / Docker
 
 ```bash

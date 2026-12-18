@@ -4,6 +4,7 @@
 #   1) evcc im LXC-Container (Debian 13) + NetBird + Fernwartungs-Firewall
 #   2) Home Assistant OS als VM (NetBird danach als Add-on, siehe README)
 #   4) eigener NetBird-Server als LXC (Docker + offizielles NetBird-Setup)
+#   5) NetBird + Firewall in einen vorhandenen LXC nachruesten
 #
 # Aufruf in der Proxmox-Shell (als root):
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/Ulle80/agency-agents/main/energieweiche/fernwartung/proxmox/energieweiche-helper.sh)"
@@ -102,6 +103,55 @@ create_evcc_lxc() {
   ip="$(pct exec "$ctid" -- hostname -I | awk '{print $1}')"
   msg "Fertig. evcc im LAN: http://${ip}:7070"
   pct exec "$ctid" -- energieweiche-fernwartung status || true
+}
+
+# ---------------------------------------------------------------- Nachruesten
+# NetBird + Fernwartungs-Firewall in einen vorhandenen LXC (z. B. evcc) einbauen.
+retrofit_lxc() {
+  local items=() id status name ctid conf hostname
+  while read -r id status _ name; do
+    [ -n "$id" ] && items+=("$id" "${name:-?} (${status})")
+  done < <(pct list | awk 'NR>1 {print $1, $2, $3, $NF}')
+  [ "${#items[@]}" -gt 0 ] || fail "Keine LXC-Container gefunden."
+  ctid="$(whiptail --title "$TITLE" --menu "In welchen Container soll NetBird?" 18 70 8 "${items[@]}" 3>&1 1>&2 2>&3)" || exit 1
+  hostname="$(pct config "$ctid" | awk '/^hostname:/ {print $2}')"
+  hostname="$(ask "" "Name im NetBird-Dashboard:" "${hostname:-evcc}")"
+  ask_netbird
+  [ -n "$NB_KEY" ] || fail "Zum Nachruesten wird ein Setup-Key gebraucht."
+
+  pct exec "$ctid" -- true 2>/dev/null || { msg "Starte Container ${ctid} ..."; pct start "$ctid"; sleep 5; }
+  pct exec "$ctid" -- bash -c 'command -v apt-get >/dev/null && command -v systemctl >/dev/null' \
+    || fail "Container ${ctid} ist kein Debian/Ubuntu mit systemd (z. B. Alpine). Dort bitte manuell einrichten."
+
+  conf="/etc/pve/lxc/${ctid}.conf"
+  if ! grep -q 'dev/net/tun' "$conf"; then
+    msg "Gebe TUN-Geraet fuer Container ${ctid} frei (Container wird neu gestartet) ..."
+    cp "$conf" "/root/lxc-${ctid}.conf.vor-netbird"
+    {
+      echo "lxc.cgroup2.devices.allow: c 10:200 rwm"
+      echo "lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file"
+    } >> "$conf"
+    pct reboot "$ctid"
+    for _ in $(seq 1 30); do pct exec "$ctid" -- test -e /dev/net/tun 2>/dev/null && break; sleep 2; done
+  fi
+
+  # Steht der NetBird-Server im selben Heimnetz, loest die FRITZ!Box die eigene MyFRITZ!-Adresse
+  # intern oft nicht auf. Dann direkt auf die lokale Server-IP zeigen.
+  local nbhost localip
+  nbhost="$(echo "$NB_URL" | sed -E 's#^[a-zA-Z]+://##; s#[:/].*$##')"
+  localip="$(ask "" "Laeuft der NetBird-Server im selben Netz? Dann seine lokale IP (sonst leer lassen):" "")"
+  if [ -n "$localip" ]; then
+    pct exec "$ctid" -- bash -c "grep -q ' ${nbhost}\$' /etc/hosts || echo '${localip} ${nbhost}' >> /etc/hosts"
+  fi
+
+  msg "Installiere Fernwartung in Container ${ctid} ..."
+  pct exec "$ctid" -- bash -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates nftables >/dev/null"
+  pct exec "$ctid" -- bash -c "curl -fsSL '${RAW_BASE}/geraet/energieweiche-fernwartung' -o /usr/local/sbin/energieweiche-fernwartung && chmod 755 /usr/local/sbin/energieweiche-fernwartung"
+  pct exec "$ctid" -- energieweiche-fernwartung installieren
+  pct exec "$ctid" -- env NB_SETUP_KEY="$NB_KEY" NB_MANAGEMENT_URL="$NB_URL" NB_HOSTNAME="$hostname" \
+    energieweiche-fernwartung registrieren || fail "Anmeldung fehlgeschlagen. Erreicht der Container die Management-URL?"
+  pct exec "$ctid" -- energieweiche-fernwartung status || true
+  msg "Fertig. Die bisherige Container-Konfiguration liegt (falls geaendert) unter /root/lxc-${ctid}.conf.vor-netbird"
 }
 
 # ---------------------------------------------------------------- NetBird-Server LXC
@@ -222,15 +272,17 @@ create_haos_vm() {
   msg "Danach NetBird-Add-on einrichten, siehe README Abschnitt 'Home Assistant'."
 }
 
-choice="$(whiptail --title "$TITLE" --menu "Was soll angelegt werden?" 15 74 4 \
+choice="$(whiptail --title "$TITLE" --menu "Was soll angelegt werden?" 16 74 5 \
   "1" "evcc im LXC-Container + NetBird" \
   "2" "Home Assistant OS als VM" \
   "3" "evcc-LXC und HAOS-VM" \
-  "4" "Eigener NetBird-Server als LXC (statt NetBird Cloud)" 3>&1 1>&2 2>&3)" || exit 1
+  "4" "Eigener NetBird-Server als LXC (statt NetBird Cloud)" \
+  "5" "NetBird in vorhandenen LXC nachruesten (z. B. evcc)" 3>&1 1>&2 2>&3)" || exit 1
 
 case "$choice" in
   1) create_evcc_lxc ;;
   2) create_haos_vm ;;
   3) create_evcc_lxc; create_haos_vm ;;
   4) create_netbird_server ;;
+  5) retrofit_lxc ;;
 esac

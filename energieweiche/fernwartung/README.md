@@ -16,7 +16,8 @@ also kein Port im Router freigegeben werden.
 
 1. **Zugriffsregel in NetBird:** nur Gruppe `admins` → Gruppe `kunden-geraete`, nur benötigte Ports. Kundengeräte sehen sich untereinander nicht.
 2. **Keine Routen:** Der Client läuft mit `--disable-server-routes --disable-client-routes --block-lan-access`. Das Gerät kann also kein Router ins LAN werden, selbst wenn das im Dashboard versehentlich eingestellt würde.
-3. **Eigene Firewall auf dem Gerät** (`/etc/energieweiche/firewall.nft`): Auf dem VPN-Interface `wt0` sind nur die TCP-Ports 22 (SSH), 443 (evcc über HTTPS), 7070 (evcc), 8123 (Home Assistant) und 9090 (Cockpit) offen. Forwarding vom und zum VPN ist gesperrt, IP-Forwarding ist aus.
+3. **Eigene Firewall direkt am VPN-Interface** (`/etc/energieweiche/firewall.nft`, nftables `netdev ingress` an `wt0`): Über das VPN kommen nur ICMP und die TCP-Ports 22 (SSH), 443 (evcc über HTTPS), 7070 (evcc), 8123 (Home Assistant) und 9090 (Cockpit) herein, und das nur an Adressen im NetBird-Netz (100.64.0.0/10). Pakete an Adressen im Kundennetz werden schon am Interface verworfen. Zusätzlich ist IP-Forwarding aus.
+   Warum am Interface und nicht in einer normalen input-Kette: NetBird trägt in fremde input/forward-Ketten eigene „accept“-Regeln für `wt0` ein (für firewalld/ufw) und würde sie damit aushebeln. Das hat der erste Test am Pi gezeigt.
 4. **Docker-Variante:** evcc teilt sich das Netzwerk nur mit dem NetBird-Container. Über das VPN ist nur evcc erreichbar, das NAS selbst nicht.
 5. **Kunden-Schalter:** `sudo energieweiche-fernwartung aus` (oder in Cockpit unter *Dienste* den Dienst `netbird` stoppen). Mit `an` geht die Fernwartung wieder an.
 
@@ -119,6 +120,7 @@ docker compose -f compose-homeassistant.yaml up -d
 
 ## Getestet
 
+- Firewall (v0.2.0): Testpakete in ein `wt0`-Interface eingespeist. Erlaubter Port kommt durch, gesperrter Port und Ziel im Kundennetz werden verworfen.
 - Geräte-Skript: Installation, Firewall-Regeln, Konfig-Datei mit Windows-Zeilenenden, Aus/An-Schalter (Testcontainer mit systemd, amd64).
 - Docker-Paket: evcc läuft im Netzwerk des NetBird-Containers und ist im LAN auf Port 7070 erreichbar, IP-Forwarding ist aus.
 - Pi-Image: wird gebaut, Inhalt geprüft. Der Start auf echter Hardware steht noch aus, das ist dein Test.

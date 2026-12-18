@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 # EW_ROOT: nur fuer den Image-Bau (Dateien in ein gemountetes Root-Dateisystem schreiben)
 R="${EW_ROOT:-}"
 NETBIRD_BIN="${R}/usr/bin/netbird"
@@ -40,6 +40,8 @@ NETBIRD_FALLBACK_VERSION="0.85.2"
 # Ports, die ueber das VPN erreichbar sind:
 #   22 SSH, 443 evcc via Caddy (evcc-Image), 7070 evcc direkt, 8123 Home Assistant, 9090 Cockpit
 ALLOWED_TCP_PORTS="${EW_PORTS:-22, 443, 7070, 8123, 9090}"
+# Adressbereich des NetBird-Netzes (Standard von NetBird)
+VPN_NET4="${EW_VPN_NETZ:-100.64.0.0/10}"
 BOOT_CONFIG_CANDIDATES=(/boot/firmware/energieweiche.txt /boot/energieweiche.txt)
 
 log() { echo "[energieweiche] $*"; }
@@ -81,6 +83,7 @@ install_netbird_binary() {
 }
 
 write_netbird_unit() {
+  mkdir -p "$(dirname "$NETBIRD_UNIT")"
   cat > "$NETBIRD_UNIT" <<'EOF'
 [Unit]
 Description=NetBird VPN (Energieweiche Fernwartung)
@@ -89,6 +92,7 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/bin/netbird service run --log-file /var/log/netbird/client.log --log-level info --daemon-addr unix:///var/run/netbird.sock
+ExecStartPost=-/bin/sh -c 'sleep 5; /usr/sbin/nft -f /etc/energieweiche/firewall.nft'
 Restart=always
 RestartSec=10
 LogsDirectory=netbird
@@ -104,26 +108,32 @@ write_firewall() {
   cat > "$FW_FILE" <<EOF
 #!/usr/sbin/nft -f
 # Energieweiche Fernwartung: nur dieses Geraet ist ueber das VPN (wt0) erreichbar.
-# Eigene Tabelle, damit Regeln von NetBird, Docker usw. unberuehrt bleiben.
+#
+# Die Regeln sitzen direkt am VPN-Interface (netdev ingress). Grund: NetBird setzt in fremde
+# input/forward-Ketten eigene accept-Regeln fuer wt0 (Kompatibilitaet mit firewalld/ufw) und
+# wuerde eine normale input-Kette damit aushebeln. Die ingress-Kette greift vorher.
+#
+# Erlaubt: ICMP, TCP-Ports ${ALLOWED_TCP_PORTS} an Adressen im VPN-Netz ${VPN_NET4}.
+# Alles andere, was ueber wt0 hereinkommt, wird verworfen (auch Pakete an Adressen im Kundennetz).
+
+# alte Tabelle aus Version 0.1.0 entfernen
 table inet energieweiche
 delete table inet energieweiche
 
-table inet energieweiche {
-  chain input {
-    type filter hook input priority -10; policy accept;
-    iifname != "wt*" accept
-    ct state established,related accept
+table netdev energieweiche
+delete table netdev energieweiche
+
+table netdev energieweiche {
+  chain wt0_eingang {
+    type filter hook ingress device "wt0" priority -500; policy accept;
     meta l4proto { icmp, ipv6-icmp } accept
-    tcp dport { ${ALLOWED_TCP_PORTS} } accept
+    meta protocol ip ip daddr != ${VPN_NET4} counter drop
+    meta protocol ip tcp dport { ${ALLOWED_TCP_PORTS} } accept
     counter drop
-  }
-  chain forward {
-    type filter hook forward priority -10; policy accept;
-    iifname "wt*" counter drop
-    oifname "wt*" counter drop
   }
 }
 EOF
+  mkdir -p "$(dirname "$FW_UNIT")"
   cat > "$FW_UNIT" <<EOF
 [Unit]
 Description=Energieweiche Fernwartung Firewall (nur Geraetezugriff)
@@ -134,7 +144,7 @@ After=network-pre.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f ${FW_FILE_ON_DEVICE}
-ExecStop=/usr/sbin/nft delete table inet energieweiche
+ExecStop=/usr/sbin/nft delete table netdev energieweiche
 
 [Install]
 WantedBy=multi-user.target
@@ -256,7 +266,7 @@ cmd_status() {
   else
     echo "Fernwartung ist AUS (Dienst netbird gestoppt)."
   fi
-  nft list table inet energieweiche >/dev/null 2>&1 && echo "Firewall: aktiv" || echo "Firewall: NICHT aktiv"
+  nft list table netdev energieweiche >/dev/null 2>&1 && echo "Firewall: aktiv" || echo "Firewall: NICHT aktiv"
 }
 
 cmd_aus() {

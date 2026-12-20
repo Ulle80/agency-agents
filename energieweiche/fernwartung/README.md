@@ -19,7 +19,7 @@ also kein Port im Router freigegeben werden.
 3. **Eigene Firewall direkt am VPN-Interface** (`/etc/energieweiche/firewall.nft`, nftables `netdev ingress` an `wt0`): Über das VPN kommen nur ICMP und die TCP-Ports 22 (SSH), 443 (evcc über HTTPS), 7070 (evcc), 8123 (Home Assistant) und 9090 (Cockpit) herein, und das nur an Adressen im NetBird-Netz (100.64.0.0/10). Pakete an Adressen im Kundennetz werden schon am Interface verworfen. Zusätzlich ist IP-Forwarding aus.
    Warum am Interface und nicht in einer normalen input-Kette: NetBird trägt in fremde input/forward-Ketten eigene „accept“-Regeln für `wt0` ein (für firewalld/ufw) und würde sie damit aushebeln. Das hat der erste Test am Pi gezeigt.
 4. **Docker-Variante:** evcc teilt sich das Netzwerk nur mit dem NetBird-Container. Über das VPN ist nur evcc erreichbar, das NAS selbst nicht.
-5. **Kunden-Schalter:** `sudo energieweiche-fernwartung aus` (oder in Cockpit unter *Dienste* den Dienst `netbird` stoppen). Mit `an` geht die Fernwartung wieder an.
+5. **Kunden-Schalter:** Webseite `http://<geraet-ip>:8090` im Heimnetz (Handy oder PC), ein Knopf *Fernwartung ausschalten* bzw. *einschalten*. Siehe Abschnitt [Kunden-Schalter](#kunden-schalter). Alternativ im Terminal `sudo energieweiche-fernwartung aus` bzw. `an`.
 
 Ehrlicher Hinweis: Wer per SSH als Admin auf dem Gerät ist, kann von dort aus technisch ins LAN, denn evcc muss ja Wallbox und Wechselrichter erreichen. Die Trennung gilt also auf Netzwerkebene. Dazu kommen der Vertrag (AVV, Einwilligung) und der Kunden-Schalter.
 
@@ -68,7 +68,7 @@ Für echte Kunden später lieber einen kleinen VPS nutzen. Er hat eine feste IP,
 ## Schritt 2a: Raspberry Pi
 
 1. Image `energieweiche-evcc-rpi-<version>.img.xz` mit dem Raspberry Pi Imager flashen (*Eigenes Image verwenden*).
-2. SD-Karte neu einstecken. Unter Windows erscheint die Boot-Partition. Dort `energieweiche.txt` öffnen und `SETUP_KEY` sowie `GERAETENAME` eintragen. `MANAGEMENT_URL` bleibt für die Cloud leer.
+2. SD-Karte neu einstecken. Unter Windows erscheint die Boot-Partition. Dort `energieweiche.txt` öffnen und `SETUP_KEY` sowie `GERAETENAME` eintragen, optional `SCHALTER_PIN`. `MANAGEMENT_URL` bleibt für die Cloud leer.
 3. Pi mit Netzwerkkabel starten. Nach ein bis drei Minuten erscheint er im NetBird-Dashboard. Der Setup-Key wird danach automatisch aus der Datei gelöscht.
 4. Test von deinem Rechner (NetBird verbunden): `https://<netbird-ip>/` (evcc) und `https://<netbird-ip>:9090` (Cockpit, Benutzer `admin` / Passwort `admin`, muss beim ersten Login geändert werden).
 5. Gegenprobe: Eine andere IP aus dem Netz des Pi (z. B. den Router) über die NetBird-Verbindung anpingen. Das muss scheitern.
@@ -131,9 +131,23 @@ docker compose -f compose-homeassistant.yaml up -d
 4. Unter HAOS greift die Geräte-Firewall dieses Pakets nicht. Die Trennung kommt hier aus der NetBird-Policy (nur Ports 8123/22) und daraus, dass keine Routen freigegeben sind.
 5. evcc gibt es für HAOS als offizielles Add-on (`https://github.com/evcc-io/hassio-addon`).
 
+## Kunden-Schalter
+
+Ab Version 0.4.0 hat jedes Gerät (Pi-Image, evcc-LXC) eine kleine Schalterseite:
+
+- Aufruf im Heimnetz: `http://<ip-des-geraets>:8090`. Sie zeigt, ob die Fernwartung an ist, und hat einen großen Knopf zum Aus- bzw. Einschalten.
+- **Ausschalten wirkt sofort** (NetBird wird getrennt und deaktiviert) und **bleibt auch nach einem Neustart aus**. Ab dann ist das Gerät für Energieweiche nicht mehr erreichbar. evcc läuft normal weiter.
+- **Nur aus dem Heimnetz erreichbar.** Port 8090 ist in der Geräte-Firewall am VPN nicht freigegeben, und die Seite weist zusätzlich alle Anfragen aus dem NetBird-Netz ab. Energieweiche kann den Schalter also nicht aus der Ferne bedienen.
+- **Optionale PIN**, damit z. B. Gäste im WLAN nicht schalten: in `energieweiche.txt` `SCHALTER_PIN=` eintragen (wird beim ersten Start übernommen und aus der Datei gelöscht) oder später `sudo energieweiche-fernwartung schalter-pin 1234` (ohne PIN: entfernen). Nach 5 falschen PINs sperrt die Seite bis zum Neustart des Dienstes.
+- **Protokoll** mit Zeitstempel (`/var/lib/energieweiche/schalter.log`), auch für `aus`/`an` im Terminal. Die letzten Einträge stehen auf der Seite und dienen beiden Seiten als Nachweis.
+- Technik: Python-Standardbibliothek, Dienst `energieweiche-schalter`, keine Abhängigkeiten.
+
+Tipp für die Übergabe: Die Adresse als QR-Code-Aufkleber aufs Gerät kleben und im Router eine feste IP für das Gerät vergeben.
+
 ## Getestet
 
 - Firewall (v0.2.0): Testpakete in ein `wt0`-Interface eingespeist. Erlaubter Port kommt durch, gesperrter Port und Ziel im Kundennetz werden verworfen.
+- Kunden-Schalter (0.4.0): Seite, Aus/An, PIN richtig/falsch, Sperre nach 5 Fehlversuchen, Anfrage aus dem NetBird-Netz abgewiesen (403), Protokoll, Einbau ins Image.
 - Geräte-Skript: Installation, Firewall-Regeln, Konfig-Datei mit Windows-Zeilenenden, Aus/An-Schalter (Testcontainer mit systemd, amd64).
 - Docker-Paket: evcc läuft im Netzwerk des NetBird-Containers und ist im LAN auf Port 7070 erreichbar, IP-Forwarding ist aus.
 - Pi-Image: wird gebaut, Inhalt geprüft. Der Start auf echter Hardware steht noch aus, das ist dein Test.

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Energieweiche Kunden-Schalter
+
+Kleine Webseite auf dem Kundengeraet, mit der der Kunde die Fernwartung jederzeit
+aus- und wieder einschalten kann. Aufruf im Heimnetz: http://<geraet>:8090
+
+Grundsaetze:
+  - Nur aus dem Heimnetz erreichbar. Anfragen ueber das VPN (100.64.0.0/10) werden
+    abgewiesen; zusaetzlich ist Port 8090 in der Geraete-Firewall am VPN gesperrt.
+  - Optionale PIN (SCHALTER_PIN in energieweiche.txt bzw. /etc/energieweiche/schalter.conf).
+  - Jede Schaltung wird mit Zeitstempel protokolliert (/var/lib/energieweiche/schalter.log).
+  - Nur Python-Standardbibliothek.
+"""
+
+import hashlib
+import hmac
+import html
+import ipaddress
+import os
+import secrets
+import subprocess
+import sys
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+VERSION = "0.4.0"
+PORT = int(os.environ.get("EW_SCHALTER_PORT", "8090"))
+CONF = os.environ.get("EW_SCHALTER_CONF", "/etc/energieweiche/schalter.conf")
+LOG = os.environ.get("EW_SCHALTER_LOG", "/var/lib/energieweiche/schalter.log")
+TOOL = os.environ.get("EW_TOOL", "/usr/local/sbin/energieweiche-fernwartung")
+VPN_NETZ = ipaddress.ip_network(os.environ.get("EW_VPN_NETZ", "100.64.0.0/10"))
+FORM_TOKEN = secrets.token_urlsafe(24)
+FEHLVERSUCHE = {}  # IP -> Anzahl falscher PINs (einfache Bremse)
+
+
+def read_conf():
+    werte = {}
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            for zeile in f:
+                zeile = zeile.strip()
+                if zeile and not zeile.startswith("#") and "=" in zeile:
+                    k, v = zeile.split("=", 1)
+                    werte[k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return werte
+
+
+def pin_hash():
+    return read_conf().get("PIN_SHA256", "")
+
+
+def pin_ok(eingabe):
+    soll = pin_hash()
+    if not soll:
+        return True
+    ist = hashlib.sha256(eingabe.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(ist, soll)
+
+
+def protokoll_lesen(n=15):
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            zeilen = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    return list(reversed(zeilen[-n:]))
+
+
+def run(*args, timeout=90):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+
+
+def zustand():
+    aktiv = run("systemctl", "is-active", "netbird.service", timeout=10)[1] == "active"
+    verbunden = False
+    if aktiv:
+        rc, out = run("netbird", "status", timeout=10)
+        verbunden = rc == 0 and "Management: Connected" in out
+    return aktiv, verbunden
+
+
+BRAND_CSS = """
+:root{--petrol:#0F4C5C;--orange:#E07A2E;--leinen:#F6F4EF;--text:#1d2b30;--rot:#b3261e;--gruen:#2e7d32}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--leinen);color:var(--text)}
+header{background:var(--petrol);color:#fff;padding:18px 20px}
+header h1{margin:0;font-size:1.25rem;font-weight:600}
+header p{margin:4px 0 0;opacity:.85;font-size:.9rem}
+main{max-width:560px;margin:0 auto;padding:20px}
+.karte{background:#fff;border-radius:14px;padding:22px;box-shadow:0 1px 4px rgba(0,0,0,.08);margin-bottom:18px}
+.status{display:flex;align-items:center;gap:14px;font-size:1.15rem;font-weight:600}
+.punkt{width:18px;height:18px;border-radius:50%;flex:none}
+.an .punkt{background:var(--gruen)} .aus .punkt{background:#9aa5a8}
+.hinweis{color:#4a5a5f;font-size:.95rem;line-height:1.45}
+label{display:block;margin:16px 0 6px;font-size:.95rem}
+input[type=password]{width:100%;padding:12px;font-size:1.1rem;border:1px solid #c7cfd1;border-radius:10px}
+button{width:100%;margin-top:16px;padding:16px;font-size:1.1rem;font-weight:600;border:0;border-radius:12px;color:#fff;cursor:pointer}
+button.aus{background:var(--rot)} button.an{background:var(--petrol)}
+.meldung{padding:12px 14px;border-radius:10px;margin-bottom:18px}
+.meldung.ok{background:#e6f2e7} .meldung.fehler{background:#fbe5e3}
+h2{font-size:1rem;margin:0 0 10px}
+ul{list-style:none;padding:0;margin:0;font-family:ui-monospace,Consolas,monospace;font-size:.82rem}
+li{padding:5px 0;border-bottom:1px solid #eee}
+footer{text-align:center;font-size:.8rem;color:#6b7a7e;padding:10px 0 30px}
+"""
+
+
+def seite(meldung="", fehler=False):
+    aktiv, verbunden = zustand()
+    pin_noetig = bool(pin_hash())
+    if aktiv:
+        klasse, titel = "an", "Fernwartung ist EINGESCHALTET"
+        text = ("Energieweiche kann dieses Gerät (und nur dieses Gerät) über eine verschlüsselte "
+                "Verbindung warten. Ihr übriges Heimnetz ist nicht erreichbar.")
+        text += " Verbindung steht." if verbunden else " Die Verbindung wird gerade aufgebaut."
+        knopf = '<button class="aus" name="aktion" value="aus">Fernwartung ausschalten</button>'
+    else:
+        klasse, titel = "aus", "Fernwartung ist AUSGESCHALTET"
+        text = ("Energieweiche hat keinen Zugriff auf dieses Gerät. Ihre Anlage läuft ganz normal weiter. "
+                "Für Wartung oder Hilfe können Sie die Fernwartung hier wieder einschalten.")
+        knopf = '<button class="an" name="aktion" value="an">Fernwartung einschalten</button>'
+    pin_feld = ('<label for="pin">PIN</label><input type="password" id="pin" name="pin" '
+                'inputmode="numeric" autocomplete="off" required>') if pin_noetig else ""
+    m = ""
+    if meldung:
+        m = f'<div class="meldung {"fehler" if fehler else "ok"}">{html.escape(meldung)}</div>'
+    eintraege = "".join(f"<li>{html.escape(z)}</li>" for z in protokoll_lesen()) or "<li>Noch keine Schaltungen.</li>"
+    return f"""<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fernwartung: Kunden-Schalter</title><style>{BRAND_CSS}</style></head>
+<body><header><h1>Energieweiche Fernwartung</h1><p>Ihr Schalter: Sie entscheiden, ob wir auf dieses Gerät zugreifen dürfen.</p></header>
+<main>{m}
+<div class="karte {klasse}"><div class="status"><span class="punkt"></span>{titel}</div>
+<p class="hinweis">{text}</p>
+<form method="post" action="/schalten"><input type="hidden" name="token" value="{FORM_TOKEN}">{pin_feld}{knopf}</form></div>
+<div class="karte"><h2>Protokoll</h2><ul>{eintraege}</ul></div>
+<p class="hinweis">Diese Seite ist nur aus Ihrem Heimnetz erreichbar, nicht über die Fernwartung.
+Ausschalten wirkt sofort und bleibt auch nach einem Neustart bestehen.</p>
+</main><footer>Energieweiche Kunden-Schalter {VERSION}</footer></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "EnergieweicheSchalter"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def client_ip(self):
+        ip = ipaddress.ip_address(self.client_address[0])
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip
+
+    def ueber_vpn(self):
+        ip = self.client_ip()
+        return ip.version == 4 and ip in VPN_NETZ
+
+    def antwort(self, code, body, typ="text/html; charset=utf-8"):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", typ)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.ueber_vpn():
+            return self.antwort(403, "Nur aus dem Heimnetz erreichbar.", "text/plain; charset=utf-8")
+        if self.path in ("/", "/index.html"):
+            return self.antwort(200, seite())
+        if self.path == "/status":
+            aktiv, verbunden = zustand()
+            return self.antwort(200, f'{{"fernwartung":{str(aktiv).lower()},"verbunden":{str(verbunden).lower()}}}',
+                                "application/json")
+        self.antwort(404, "Nicht gefunden", "text/plain; charset=utf-8")
+
+    def do_POST(self):
+        if self.ueber_vpn():
+            return self.antwort(403, "Nur aus dem Heimnetz erreichbar.", "text/plain; charset=utf-8")
+        if self.path != "/schalten":
+            return self.antwort(404, "Nicht gefunden", "text/plain; charset=utf-8")
+        laenge = min(int(self.headers.get("Content-Length") or 0), 4096)
+        daten = parse_qs(self.rfile.read(laenge).decode("utf-8", "replace"))
+        token = daten.get("token", [""])[0]
+        aktion = daten.get("aktion", [""])[0]
+        pin = daten.get("pin", [""])[0]
+        ip = str(self.client_ip())
+        if not hmac.compare_digest(token, FORM_TOKEN):
+            return self.antwort(400, seite("Die Seite war veraltet. Bitte noch einmal versuchen.", True))
+        if aktion not in ("an", "aus"):
+            return self.antwort(400, seite("Unbekannte Aktion.", True))
+        if FEHLVERSUCHE.get(ip, 0) >= 5:
+            return self.antwort(429, seite("Zu viele falsche PINs. Bitte das Gerät neu starten oder später erneut versuchen.", True))
+        if not pin_ok(pin):
+            FEHLVERSUCHE[ip] = FEHLVERSUCHE.get(ip, 0) + 1
+            return self.antwort(403, seite("Die PIN ist falsch.", True))
+        FEHLVERSUCHE.pop(ip, None)
+        env = dict(os.environ, EW_QUELLE=f"Kunden-Schalter ({ip})")
+        try:
+            p = subprocess.run([TOOL, aktion], capture_output=True, text=True, timeout=90, env=env)
+            ok = p.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        if not ok:
+            return self.antwort(500, seite("Das Schalten hat nicht geklappt. Notfalls Netzstecker ziehen oder Energieweiche anrufen.", True))
+        text = "Fernwartung ist jetzt ausgeschaltet." if aktion == "aus" else "Fernwartung ist jetzt eingeschaltet."
+        self.antwort(200, seite(text))
+
+
+class Server(ThreadingHTTPServer):
+    address_family = __import__("socket").AF_INET6
+    daemon_threads = True
+
+    def server_bind(self):
+        import socket
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            pass
+        super().server_bind()
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--version":
+        print(VERSION)
+        return
+    try:
+        srv = Server(("::", PORT), Handler)
+    except OSError:
+        srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+        srv.daemon_threads = True
+    print(f"Energieweiche Kunden-Schalter {VERSION} auf Port {PORT}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

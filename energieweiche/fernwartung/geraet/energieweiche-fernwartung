@@ -14,6 +14,7 @@
 #   energieweiche-fernwartung erststart         fuer den Boot-Dienst: liest Konfig von der Boot-Partition
 #   energieweiche-fernwartung status            Verbindungsstatus anzeigen
 #   energieweiche-fernwartung aus | an          Fernwartung ab- bzw. wieder einschalten (Kunden-Schalter)
+#   energieweiche-fernwartung schalter-pin [PIN] PIN fuer die Schalterseite (Port 8090) setzen, ohne PIN: entfernen
 #   energieweiche-fernwartung netbird-update    NetBird-Client auf die neueste Version bringen
 #   energieweiche-fernwartung evcc-installieren evcc aus dem offiziellen APT-Repo installieren
 #   energieweiche-fernwartung evcc-update       evcc auf die neueste Version bringen
@@ -30,7 +31,7 @@
 
 set -euo pipefail
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 # EW_ROOT: nur fuer den Image-Bau (Dateien in ein gemountetes Root-Dateisystem schreiben)
 R="${EW_ROOT:-}"
 NETBIRD_BIN="${R}/usr/bin/netbird"
@@ -48,6 +49,10 @@ NETBIRD_FALLBACK_VERSION="0.85.2"
 ALLOWED_TCP_PORTS="${EW_PORTS:-22, 443, 7070, 8123, 9090}"
 # Adressbereich des NetBird-Netzes (Standard von NetBird)
 VPN_NET4="${EW_VPN_NETZ:-100.64.0.0/10}"
+SCHALTER_BIN="${R}/usr/local/sbin/energieweiche-schalter"
+SCHALTER_UNIT="${R}/etc/systemd/system/energieweiche-schalter.service"
+SCHALTER_CONF="${R}/etc/energieweiche/schalter.conf"
+SCHALTER_LOG="${R}/var/lib/energieweiche/schalter.log"
 BOOT_CONFIG_CANDIDATES=(/boot/firmware/energieweiche.txt /boot/energieweiche.txt)
 
 log() { echo "[energieweiche] $*"; }
@@ -162,6 +167,56 @@ net.ipv6.conf.all.forwarding = 0
 EOF
 }
 
+schalter_log() {
+  # Protokoll fuer die Schalterseite (Nachweis, wann die Fernwartung an/aus war)
+  mkdir -p "$(dirname "$SCHALTER_LOG")"
+  printf '%s  Fernwartung %s  (%s)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "${EW_QUELLE:-Befehl auf dem Geraet}" >> "$SCHALTER_LOG"
+}
+
+write_schalter() {
+  # Kunden-Schalter (Webseite Port 8090, nur Heimnetz) installieren
+  local src; src="$(cd "$(dirname "$0")" && pwd)/energieweiche-schalter"
+  if [ ! -f "$src" ]; then
+    log "WARNUNG: energieweiche-schalter liegt nicht neben diesem Skript, Schalterseite wird nicht installiert."
+    return 1
+  fi
+  if [ "$src" != "$SCHALTER_BIN" ]; then install -D -m 0755 "$src" "$SCHALTER_BIN"; fi
+  mkdir -p "$(dirname "$SCHALTER_UNIT")" "$(dirname "$SCHALTER_CONF")"
+  [ -f "$SCHALTER_CONF" ] || set_schalter_pin ""
+  cat > "$SCHALTER_UNIT" <<'EOF'
+[Unit]
+Description=Energieweiche Kunden-Schalter (Fernwartung an/aus, Port 8090, nur Heimnetz)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/energieweiche-schalter
+Restart=always
+RestartSec=5
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+set_schalter_pin() {
+  local pin="$1" hash=""
+  if [ -n "$pin" ]; then
+    [[ "$pin" =~ ^[0-9A-Za-z]{4,32}$ ]] || die "PIN: 4 bis 32 Ziffern oder Buchstaben."
+    hash=$(printf '%s' "$pin" | sha256sum | cut -d' ' -f1)
+  fi
+  mkdir -p "$(dirname "$SCHALTER_CONF")"
+  ( umask 077; printf '# PIN fuer die Schalterseite (SHA-256), leer = keine PIN\nPIN_SHA256=%s\n' "$hash" > "$SCHALTER_CONF" )
+}
+
+cmd_schalter_pin() {
+  need_root
+  set_schalter_pin "${1:-}"
+  if [ -n "${1:-}" ]; then log "PIN fuer die Schalterseite gesetzt."; else log "PIN fuer die Schalterseite entfernt."; fi
+}
+
 cmd_installieren() {
   need_root
   local admin=0
@@ -188,9 +243,15 @@ cmd_installieren() {
   fi
   write_firewall
   sysctl -q -p "$SYSCTL_FILE" 2>/dev/null || log "Hinweis: sysctl nicht setzbar (z. B. im Container), Firewall blockiert Forwarding trotzdem."
+  local schalter=""
+  if command -v python3 >/dev/null && write_schalter; then schalter="energieweiche-schalter.service"; fi
   systemctl daemon-reload
-  systemctl enable --now energieweiche-firewall.service netbird.service
+  # shellcheck disable=SC2086
+  systemctl enable --now energieweiche-firewall.service netbird.service $schalter
   mkdir -p "$STATE_DIR"
+  if [ -n "$schalter" ]; then
+    log "Kunden-Schalter: http://$(hostname -I 2>/dev/null | awk '{print $1}'):8090 (nur im Heimnetz)"
+  fi
   log "Installation fertig. Jetzt registrieren: energieweiche-fernwartung registrieren --setup-key <KEY> --name <name>"
 }
 
@@ -205,6 +266,8 @@ do_register() {
   for i in $(seq 1 30); do
     if "$NETBIRD_BIN" "${args[@]}"; then
       touch "${STATE_DIR}/registriert"
+      # Firewall jetzt neu laden: beim allerersten Start gab es wt0 noch nicht
+      [ -f "${STATE_DIR}/admin" ] || { sleep 3; nft -f "$FW_FILE" 2>/dev/null || true; }
       log "Geraet ist registriert und verbunden."
       return 0
     fi
@@ -257,7 +320,13 @@ cmd_erststart() {
   local conf=""
   for c in "${BOOT_CONFIG_CANDIDATES[@]}"; do [ -f "$c" ] && conf="$c" && break; done
   [ -n "$conf" ] || { log "Keine Konfigurationsdatei gefunden, Fernwartung bleibt aus."; return 0; }
-  local key mgmt name
+  local key mgmt name pin
+  pin=$(read_conf_value "$conf" SCHALTER_PIN)
+  if [ -n "$pin" ]; then
+    set_schalter_pin "$pin"
+    sed -i 's/^\([[:space:]]*SCHALTER_PIN[[:space:]]*=\).*/\1/' "$conf" || true
+    log "PIN fuer die Schalterseite uebernommen."
+  fi
   key=$(read_conf_value "$conf" SETUP_KEY)
   mgmt=$(read_conf_value "$conf" MANAGEMENT_URL)
   name=$(read_conf_value "$conf" GERAETENAME)
@@ -292,6 +361,7 @@ cmd_aus() {
   need_root
   "$NETBIRD_BIN" down 2>/dev/null || true
   systemctl disable --now netbird.service
+  schalter_log "AUS"
   log "Fernwartung ist ausgeschaltet. Wieder einschalten: energieweiche-fernwartung an"
 }
 
@@ -300,6 +370,9 @@ cmd_an() {
   systemctl enable --now energieweiche-firewall.service netbird.service
   sleep 2
   timeout 60 "$NETBIRD_BIN" up >/dev/null 2>&1 || log "Hinweis: Verbindung wird im Hintergrund weiter aufgebaut."
+  # Firewall nach dem Verbindungsaufbau neu laden (netdev-Kette braucht das wt0-Interface)
+  nft -f "$FW_FILE" 2>/dev/null || true
+  schalter_log "AN"
   log "Fernwartung ist eingeschaltet."
 }
 
@@ -378,11 +451,12 @@ cmd_image_vorbereiten() {
   install -D -m 0755 "$0" "${R}/usr/local/sbin/energieweiche-fernwartung"
   write_netbird_unit
   write_firewall
+  write_schalter
   mkdir -p "$STATE_DIR" "${R}/etc/systemd/system/multi-user.target.wants"
   local here; here="$(cd "$(dirname "$0")" && pwd)"
   install -m 0644 "${here}/energieweiche-erststart.service" "${R}/etc/systemd/system/"
   local u
-  for u in netbird.service energieweiche-firewall.service energieweiche-erststart.service; do
+  for u in netbird.service energieweiche-firewall.service energieweiche-erststart.service energieweiche-schalter.service; do
     ln -sf "/etc/systemd/system/${u}" "${R}/etc/systemd/system/multi-user.target.wants/${u}"
   done
   log "Dateien in ${R} geschrieben."
@@ -396,6 +470,7 @@ case "${1:-}" in
   status) cmd_status ;;
   aus) cmd_aus ;;
   an) cmd_an ;;
+  schalter-pin) shift; cmd_schalter_pin "$@" ;;
   netbird-update) cmd_netbird_update ;;
   evcc-installieren) cmd_evcc_installieren ;;
   evcc-update) cmd_evcc_update ;;

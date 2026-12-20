@@ -15,7 +15,7 @@ set -euo pipefail
 # Locale, die es in jedem Container gibt (pct exec reicht LANG des Hosts weiter)
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
-EW_REF="${EW_REF:-main}"
+EW_REF="${EW_REF:-claude/project-thread-rcr1yn}"
 RAW_BASE="https://raw.githubusercontent.com/Ulle80/agency-agents/${EW_REF}/energieweiche/fernwartung"
 TITLE="Energieweiche Fernwartung"
 
@@ -90,7 +90,7 @@ create_evcc_lxc() {
 
   msg "Installiere Grundpakete, evcc und Fernwartung ..."
   pct exec "$ctid" -- bash -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates nftables >/dev/null"
-  pct exec "$ctid" -- bash -c "curl -fsSL '${RAW_BASE}/geraet/energieweiche-fernwartung' -o /usr/local/sbin/energieweiche-fernwartung && chmod 755 /usr/local/sbin/energieweiche-fernwartung"
+  pct exec "$ctid" -- bash -c "curl -fsSL '${RAW_BASE}/geraet/energieweiche-fernwartung' -o /usr/local/sbin/energieweiche-fernwartung && curl -fsSL '${RAW_BASE}/geraet/energieweiche-schalter' -o /usr/local/sbin/energieweiche-schalter && chmod 755 /usr/local/sbin/energieweiche-fernwartung /usr/local/sbin/energieweiche-schalter"
   pct exec "$ctid" -- energieweiche-fernwartung evcc-installieren
   pct exec "$ctid" -- energieweiche-fernwartung installieren
 
@@ -147,7 +147,7 @@ retrofit_lxc() {
 
   msg "Installiere Fernwartung in Container ${ctid} ..."
   pct exec "$ctid" -- bash -c "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates nftables >/dev/null"
-  pct exec "$ctid" -- bash -c "curl -fsSL '${RAW_BASE}/geraet/energieweiche-fernwartung' -o /usr/local/sbin/energieweiche-fernwartung && chmod 755 /usr/local/sbin/energieweiche-fernwartung"
+  pct exec "$ctid" -- bash -c "curl -fsSL '${RAW_BASE}/geraet/energieweiche-fernwartung' -o /usr/local/sbin/energieweiche-fernwartung && curl -fsSL '${RAW_BASE}/geraet/energieweiche-schalter' -o /usr/local/sbin/energieweiche-schalter && chmod 755 /usr/local/sbin/energieweiche-fernwartung /usr/local/sbin/energieweiche-schalter"
   pct exec "$ctid" -- energieweiche-fernwartung installieren
   pct exec "$ctid" -- env NB_SETUP_KEY="$NB_KEY" NB_MANAGEMENT_URL="$NB_URL" NB_HOSTNAME="$hostname" \
     energieweiche-fernwartung registrieren || fail "Anmeldung fehlgeschlagen. Erreicht der Container die Management-URL?"

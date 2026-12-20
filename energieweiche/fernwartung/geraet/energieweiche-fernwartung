@@ -225,6 +225,7 @@ cmd_installieren() {
   command -v curl >/dev/null || missing+=(curl)
   command -v nft  >/dev/null || missing+=(nftables)
   [ -e /etc/ssl/certs/ca-certificates.crt ] || missing+=(ca-certificates)
+  command -v python3 >/dev/null || missing+=(python3)  # fuer den Kunden-Schalter
   if [ "${#missing[@]}" -gt 0 ]; then
     log "Installiere Pakete: ${missing[*]}"
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"

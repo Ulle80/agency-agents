@@ -1,0 +1,13 @@
+# Energieweiche Fernwartung
+# Diese Datei liegt auf der Boot-Partition (unter Windows als Laufwerk "bootfs" sichtbar).
+# Vor dem ersten Start ausfuellen. Der Setup-Key wird nach erfolgreicher Anmeldung automatisch geloescht.
+#
+# SETUP_KEY:      aus dem NetBird-Dashboard (Setup Keys), mit Auto-Gruppe "kunden-geraete"
+# MANAGEMENT_URL: leer lassen fuer NetBird Cloud, sonst z. B. https://vpn.energieweiche.de:443
+# GERAETENAME:    so erscheint das Geraet im Dashboard, z. B. kunde-mustermann-evcc
+# SCHALTER_PIN:   optional, PIN fuer den Kunden-Schalter (http://<geraet>:8090), 4-32 Ziffern/Buchstaben
+
+SETUP_KEY=
+MANAGEMENT_URL=
+GERAETENAME=
+SCHALTER_PIN=

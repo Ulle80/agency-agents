@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+# Energieweiche Fernwartung: richtet den NetBird-VPN-Client auf einem Kundengeraet ein
+# (Raspberry Pi mit evcc-Image, Debian-LXC auf Proxmox oder anderer Debian-Rechner).
+#
+# Grundsatz: Erreichbar ist NUR dieses Geraet, nie das Kundennetz.
+#   - NetBird laeuft ohne Server-Routen (kein Routing ins LAN)
+#   - eigene nftables-Tabelle: auf dem VPN-Interface nur freigegebene Ports, kein Forwarding
+#   - IP-Forwarding im Kernel aus
+#   - Kunde kann den Zugang jederzeit abschalten (Befehl "aus" oder Dienst "netbird" stoppen)
+#
+# Befehle:
+#   energieweiche-fernwartung installieren      NetBird + Firewall installieren (idempotent)
+#   energieweiche-fernwartung registrieren      Geraet mit Setup-Key anmelden
+#   energieweiche-fernwartung erststart         fuer den Boot-Dienst: liest Konfig von der Boot-Partition
+#   energieweiche-fernwartung status            Verbindungsstatus anzeigen
+#   energieweiche-fernwartung aus | an          Fernwartung ab- bzw. wieder einschalten (Kunden-Schalter)
+#   energieweiche-fernwartung schalter-pin [PIN] PIN fuer die Schalterseite (Port 8090) setzen, ohne PIN: entfernen
+#   energieweiche-fernwartung netbird-update    NetBird-Client auf die neueste Version bringen
+#   energieweiche-fernwartung evcc-installieren evcc aus dem offiziellen APT-Repo installieren
+#   energieweiche-fernwartung evcc-update       evcc auf die neueste Version bringen
+#   energieweiche-fernwartung admin-zugang "<ssh-public-key>"
+#                                               SSH-Zugang fuer die Verwaltungs-App (Benutzer ewadmin,
+#                                               darf per sudo nur evcc-update und status)
+#   energieweiche-fernwartung installieren --admin
+#                                               fuer den Verwaltungsrechner: NetBird ohne Geraete-Firewall
+#
+# Optionen fuer "registrieren":
+#   --setup-key KEY | --setup-key-file DATEI  (oder Umgebungsvariable NB_SETUP_KEY)
+#   --management-url URL                      (Standard: NetBird Cloud, fuer Selbsthosting eigene URL)
+#   --name GERAETENAME                        (z. B. kunde-mustermann-evcc)
+
+set -euo pipefail
+
+VERSION="0.4.0"
+# EW_ROOT: nur fuer den Image-Bau (Dateien in ein gemountetes Root-Dateisystem schreiben)
+R="${EW_ROOT:-}"
+NETBIRD_BIN="${R}/usr/bin/netbird"
+NETBIRD_UNIT="${R}/etc/systemd/system/netbird.service"
+FW_FILE_ON_DEVICE="/etc/energieweiche/firewall.nft"
+FW_FILE="${R}${FW_FILE_ON_DEVICE}"
+FW_UNIT="${R}/etc/systemd/system/energieweiche-firewall.service"
+STATE_DIR="${R}/var/lib/energieweiche"
+SYSCTL_FILE="${R}/etc/sysctl.d/99-energieweiche.conf"
+DEFAULT_MGMT_URL="https://api.netbird.io:443"
+# Getestete Version, falls die neueste nicht ermittelt werden kann
+NETBIRD_FALLBACK_VERSION="0.85.2"
+# Ports, die ueber das VPN erreichbar sind:
+#   22 SSH, 443 evcc via Caddy (evcc-Image), 7070 evcc direkt, 8123 Home Assistant, 9090 Cockpit
+ALLOWED_TCP_PORTS="${EW_PORTS:-22, 443, 7070, 8123, 9090}"
+# Adressbereich des NetBird-Netzes (Standard von NetBird)
+VPN_NET4="${EW_VPN_NETZ:-100.64.0.0/10}"
+SCHALTER_BIN="${R}/usr/local/sbin/energieweiche-schalter"
+SCHALTER_UNIT="${R}/etc/systemd/system/energieweiche-schalter.service"
+SCHALTER_CONF="${R}/etc/energieweiche/schalter.conf"
+SCHALTER_LOG="${R}/var/lib/energieweiche/schalter.log"
+BOOT_CONFIG_CANDIDATES=(/boot/firmware/energieweiche.txt /boot/energieweiche.txt)
+
+log() { echo "[energieweiche] $*"; }
+die() { echo "[energieweiche] FEHLER: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "Bitte als root bzw. mit sudo ausfuehren."; }
+
+arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    armv7l|armv6l) echo armv6 ;;
+    *) die "Unbekannte Architektur $(uname -m)" ;;
+  esac
+}
+
+latest_netbird_version() {
+  # Ohne GitHub-API (Ratenlimit): Redirect von /releases/latest auswerten
+  local url
+  url=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/netbirdio/netbird/releases/latest 2>/dev/null) || return 1
+  echo "${url##*/v}"
+}
+
+install_netbird_binary() {
+  local version="${1:-}" a tmp
+  a=$(arch)
+  [ -n "$version" ] || version=$(latest_netbird_version) || version="$NETBIRD_FALLBACK_VERSION"
+  log "Lade NetBird ${version} (${a}) von GitHub ..."
+  tmp=$(mktemp -d)
+  local base="https://github.com/netbirdio/netbird/releases/download/v${version}"
+  local file="netbird_${version}_linux_${a}.tar.gz"
+  curl -fsSL -o "${tmp}/${file}" "${base}/${file}"
+  curl -fsSL -o "${tmp}/checksums.txt" "${base}/netbird_${version}_checksums.txt"
+  (cd "$tmp" && grep " ${file}\$" checksums.txt | sha256sum -c --quiet -) || die "Pruefsumme NetBird falsch"
+  tar -xzf "${tmp}/${file}" -C "$tmp" netbird
+  install -m 0755 "${tmp}/netbird" "${NETBIRD_BIN}.new"
+  mv -f "${NETBIRD_BIN}.new" "$NETBIRD_BIN"
+  rm -rf "$tmp"
+  log "NetBird $("$NETBIRD_BIN" version 2>/dev/null || echo "$version") installiert."
+}
+
+write_netbird_unit() {
+  mkdir -p "$(dirname "$NETBIRD_UNIT")"
+  cat > "$NETBIRD_UNIT" <<'EOF'
+[Unit]
+Description=NetBird VPN (Energieweiche Fernwartung)
+After=network-online.target energieweiche-firewall.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/netbird service run --log-file /var/log/netbird/client.log --log-level info --daemon-addr unix:///var/run/netbird.sock
+ExecStartPost=-/bin/sh -c 'sleep 5; /usr/sbin/nft -f /etc/energieweiche/firewall.nft'
+Restart=always
+RestartSec=10
+LogsDirectory=netbird
+StateDirectory=netbird
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+write_firewall() {
+  mkdir -p "$(dirname "$FW_FILE")" "$(dirname "$SYSCTL_FILE")"
+  cat > "$FW_FILE" <<EOF
+#!/usr/sbin/nft -f
+# Energieweiche Fernwartung: nur dieses Geraet ist ueber das VPN (wt0) erreichbar.
+#
+# Die Regeln sitzen direkt am VPN-Interface (netdev ingress). Grund: NetBird setzt in fremde
+# input/forward-Ketten eigene accept-Regeln fuer wt0 (Kompatibilitaet mit firewalld/ufw) und
+# wuerde eine normale input-Kette damit aushebeln. Die ingress-Kette greift vorher.
+#
+# Erlaubt: ICMP, TCP-Ports ${ALLOWED_TCP_PORTS} an Adressen im VPN-Netz ${VPN_NET4}.
+# Alles andere, was ueber wt0 hereinkommt, wird verworfen (auch Pakete an Adressen im Kundennetz).
+
+# alte Tabelle aus Version 0.1.0 entfernen
+table inet energieweiche
+delete table inet energieweiche
+
+table netdev energieweiche
+delete table netdev energieweiche
+
+table netdev energieweiche {
+  chain wt0_eingang {
+    type filter hook ingress device "wt0" priority -500; policy accept;
+    meta l4proto { icmp, ipv6-icmp } accept
+    meta protocol ip ip daddr != ${VPN_NET4} counter drop
+    meta protocol ip tcp dport { ${ALLOWED_TCP_PORTS} } accept
+    counter drop
+  }
+}
+EOF
+  mkdir -p "$(dirname "$FW_UNIT")"
+  cat > "$FW_UNIT" <<EOF
+[Unit]
+Description=Energieweiche Fernwartung Firewall (nur Geraetezugriff)
+Before=netbird.service
+After=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f ${FW_FILE_ON_DEVICE}
+ExecStop=/usr/sbin/nft delete table netdev energieweiche
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat > "$SYSCTL_FILE" <<'EOF'
+# Energieweiche: Geraet routet nichts ins Kundennetz
+net.ipv4.ip_forward = 0
+net.ipv6.conf.all.forwarding = 0
+EOF
+}
+
+schalter_log() {
+  # Protokoll fuer die Schalterseite (Nachweis, wann die Fernwartung an/aus war)
+  mkdir -p "$(dirname "$SCHALTER_LOG")"
+  printf '%s  Fernwartung %s  (%s)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "${EW_QUELLE:-Befehl auf dem Geraet}" >> "$SCHALTER_LOG"
+}
+
+write_schalter() {
+  # Kunden-Schalter (Webseite Port 8090, nur Heimnetz) installieren
+  local src; src="$(cd "$(dirname "$0")" && pwd)/energieweiche-schalter"
+  if [ ! -f "$src" ]; then
+    log "WARNUNG: energieweiche-schalter liegt nicht neben diesem Skript, Schalterseite wird nicht installiert."
+    return 1
+  fi
+  if [ "$src" != "$SCHALTER_BIN" ]; then install -D -m 0755 "$src" "$SCHALTER_BIN"; fi
+  mkdir -p "$(dirname "$SCHALTER_UNIT")" "$(dirname "$SCHALTER_CONF")"
+  [ -f "$SCHALTER_CONF" ] || set_schalter_pin ""
+  cat > "$SCHALTER_UNIT" <<'EOF'
+[Unit]
+Description=Energieweiche Kunden-Schalter (Fernwartung an/aus, Port 8090, nur Heimnetz)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/energieweiche-schalter
+Restart=always
+RestartSec=5
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+set_schalter_pin() {
+  local pin="$1" hash=""
+  if [ -n "$pin" ]; then
+    [[ "$pin" =~ ^[0-9A-Za-z]{4,32}$ ]] || die "PIN: 4 bis 32 Ziffern oder Buchstaben."
+    hash=$(printf '%s' "$pin" | sha256sum | cut -d' ' -f1)
+  fi
+  mkdir -p "$(dirname "$SCHALTER_CONF")"
+  ( umask 077; printf '# PIN fuer die Schalterseite (SHA-256), leer = keine PIN\nPIN_SHA256=%s\n' "$hash" > "$SCHALTER_CONF" )
+}
+
+cmd_schalter_pin() {
+  need_root
+  set_schalter_pin "${1:-}"
+  if [ -n "${1:-}" ]; then log "PIN fuer die Schalterseite gesetzt."; else log "PIN fuer die Schalterseite entfernt."; fi
+}
+
+cmd_installieren() {
+  need_root
+  local admin=0
+  [ "${1:-}" = "--admin" ] && admin=1
+  local missing=()
+  command -v curl >/dev/null || missing+=(curl)
+  command -v nft  >/dev/null || missing+=(nftables)
+  [ -e /etc/ssl/certs/ca-certificates.crt ] || missing+=(ca-certificates)
+  command -v python3 >/dev/null || missing+=(python3)  # fuer den Kunden-Schalter
+  if [ "${#missing[@]}" -gt 0 ]; then
+    log "Installiere Pakete: ${missing[*]}"
+    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+  fi
+  [ -x "$NETBIRD_BIN" ] || install_netbird_binary "${NETBIRD_VERSION:-}"
+  write_netbird_unit
+  [ -e /dev/net/tun ] || log "WARNUNG: /dev/net/tun fehlt. Im LXC-Container muss TUN freigegeben sein (macht das Proxmox-Skript)."
+  if [ "$admin" -eq 1 ]; then
+    # Verwaltungsrechner: baut selbst Verbindungen auf, die Geraete-Firewall wuerde die Antworten verwerfen
+    sed -i '/^ExecStartPost=/d' "$NETBIRD_UNIT"
+    systemctl daemon-reload
+    systemctl enable --now netbird.service
+    mkdir -p "$STATE_DIR"; touch "${STATE_DIR}/admin"
+    log "Installation (Verwaltungsrechner) fertig."
+    return 0
+  fi
+  write_firewall
+  sysctl -q -p "$SYSCTL_FILE" 2>/dev/null || log "Hinweis: sysctl nicht setzbar (z. B. im Container), Firewall blockiert Forwarding trotzdem."
+  local schalter=""
+  if command -v python3 >/dev/null && write_schalter; then schalter="energieweiche-schalter.service"; fi
+  systemctl daemon-reload
+  # shellcheck disable=SC2086
+  systemctl enable --now energieweiche-firewall.service netbird.service $schalter
+  mkdir -p "$STATE_DIR"
+  if [ -n "$schalter" ]; then
+    log "Kunden-Schalter: http://$(hostname -I 2>/dev/null | awk '{print $1}'):8090 (nur im Heimnetz)"
+  fi
+  log "Installation fertig. Jetzt registrieren: energieweiche-fernwartung registrieren --setup-key <KEY> --name <name>"
+}
+
+do_register() {
+  local key_file="$1" mgmt="$2" name="$3"
+  local args=(up --setup-key-file "$key_file" --management-url "$mgmt"
+              --disable-server-routes --block-lan-access --disable-client-routes)
+  [ -n "$name" ] && args+=(--hostname "$name")
+  # Verwaltungsrechner nimmt keine Verbindungen aus dem VPN an
+  [ -f "${STATE_DIR}/admin" ] && args+=(--block-inbound)
+  local i
+  for i in $(seq 1 30); do
+    if "$NETBIRD_BIN" "${args[@]}"; then
+      touch "${STATE_DIR}/registriert"
+      # Firewall jetzt neu laden: beim allerersten Start gab es wt0 noch nicht
+      [ -f "${STATE_DIR}/admin" ] || { sleep 3; nft -f "$FW_FILE" 2>/dev/null || true; }
+      log "Geraet ist registriert und verbunden."
+      return 0
+    fi
+    log "Verbindung zum NetBird-Server fehlgeschlagen, neuer Versuch in 20 s (${i}/30) ..."
+    sleep 20
+  done
+  return 1
+}
+
+cmd_registrieren() {
+  need_root
+  local key="${NB_SETUP_KEY:-}" key_file="" mgmt="${NB_MANAGEMENT_URL:-$DEFAULT_MGMT_URL}" name="${NB_HOSTNAME:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --setup-key) key="$2"; shift 2 ;;
+      --setup-key-file) key_file="$2"; shift 2 ;;
+      --management-url) mgmt="$2"; shift 2 ;;
+      --name) name="$2"; shift 2 ;;
+      *) die "Unbekannte Option $1" ;;
+    esac
+  done
+  [ -x "$NETBIRD_BIN" ] || cmd_installieren
+  mkdir -p "$STATE_DIR"
+  if [ -z "$key_file" ]; then
+    [ -n "$key" ] || die "Kein Setup-Key angegeben."
+    key_file="${STATE_DIR}/setup-key.tmp"
+    ( umask 077; printf '%s' "$key" > "$key_file" )
+  fi
+  systemctl start netbird.service
+  sleep 2
+  local rc=0
+  do_register "$key_file" "$mgmt" "$name" || rc=$?
+  rm -f "${STATE_DIR}/setup-key.tmp"
+  return "$rc"
+}
+
+read_conf_value() {
+  # liest KEY=WERT aus einer (evtl. unter Windows bearbeiteten) Textdatei, ohne sie auszufuehren
+  local file="$1" key="$2"
+  sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" "$file" | tr -d '\r"' | tail -n1 | sed 's/[[:space:]]*$//'
+}
+
+cmd_erststart() {
+  need_root
+  mkdir -p "$STATE_DIR"
+  if [ -f "${STATE_DIR}/registriert" ]; then
+    log "Bereits registriert, nichts zu tun."
+    return 0
+  fi
+  local conf=""
+  for c in "${BOOT_CONFIG_CANDIDATES[@]}"; do [ -f "$c" ] && conf="$c" && break; done
+  [ -n "$conf" ] || { log "Keine Konfigurationsdatei gefunden, Fernwartung bleibt aus."; return 0; }
+  local key mgmt name pin
+  pin=$(read_conf_value "$conf" SCHALTER_PIN)
+  if [ -n "$pin" ]; then
+    set_schalter_pin "$pin"
+    sed -i 's/^\([[:space:]]*SCHALTER_PIN[[:space:]]*=\).*/\1/' "$conf" || true
+    log "PIN fuer die Schalterseite uebernommen."
+  fi
+  key=$(read_conf_value "$conf" SETUP_KEY)
+  mgmt=$(read_conf_value "$conf" MANAGEMENT_URL)
+  name=$(read_conf_value "$conf" GERAETENAME)
+  [ -n "$key" ] || { log "Kein SETUP_KEY in ${conf}, Fernwartung bleibt aus."; return 0; }
+  [ -n "$mgmt" ] || mgmt="$DEFAULT_MGMT_URL"
+  [ -n "$name" ] || name="$(hostname)"
+  local key_file="${STATE_DIR}/setup-key.tmp"
+  ( umask 077; printf '%s' "$key" > "$key_file" )
+  systemctl start energieweiche-firewall.service netbird.service
+  sleep 3
+  if do_register "$key_file" "$mgmt" "$name"; then
+    # Setup-Key aus der Boot-Partition entfernen, damit er nicht auf der SD-Karte liegen bleibt
+    sed -i 's/^\([[:space:]]*SETUP_KEY[[:space:]]*=\).*/\1/' "$conf" || true
+    rm -f "$key_file"
+    return 0
+  fi
+  rm -f "$key_file"
+  return 1
+}
+
+cmd_status() {
+  echo "Energieweiche Fernwartung ${VERSION}"
+  if systemctl is-active --quiet netbird.service; then
+    "$NETBIRD_BIN" status || true
+  else
+    echo "Fernwartung ist AUS (Dienst netbird gestoppt)."
+  fi
+  nft list table netdev energieweiche >/dev/null 2>&1 && echo "Firewall: aktiv" || echo "Firewall: NICHT aktiv"
+}
+
+cmd_aus() {
+  need_root
+  "$NETBIRD_BIN" down 2>/dev/null || true
+  systemctl disable --now netbird.service
+  schalter_log "AUS"
+  log "Fernwartung ist ausgeschaltet. Wieder einschalten: energieweiche-fernwartung an"
+}
+
+cmd_an() {
+  need_root
+  systemctl enable --now energieweiche-firewall.service netbird.service
+  sleep 2
+  timeout 60 "$NETBIRD_BIN" up >/dev/null 2>&1 || log "Hinweis: Verbindung wird im Hintergrund weiter aufgebaut."
+  # Firewall nach dem Verbindungsaufbau neu laden (netdev-Kette braucht das wt0-Interface)
+  nft -f "$FW_FILE" 2>/dev/null || true
+  schalter_log "AN"
+  log "Fernwartung ist eingeschaltet."
+}
+
+cmd_netbird_update() {
+  need_root
+  local current latest
+  current=$("$NETBIRD_BIN" version 2>/dev/null || echo 0)
+  latest=$(latest_netbird_version) || die "Neueste Version nicht ermittelbar"
+  if [ "$current" = "$latest" ]; then log "NetBird ${current} ist aktuell."; return 0; fi
+  install_netbird_binary "$latest"
+  systemctl restart netbird.service
+}
+
+cmd_evcc_installieren() {
+  need_root
+  if command -v evcc >/dev/null; then log "evcc ist bereits installiert."; return 0; fi
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates gnupg debian-keyring debian-archive-keyring apt-transport-https
+  curl -1sLf 'https://dl.evcc.io/public/evcc/stable/setup.deb.sh' | bash -E
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq evcc
+  systemctl enable --now evcc
+  log "evcc laeuft auf Port 7070."
+}
+
+cmd_evcc_update() {
+  need_root
+  command -v evcc >/dev/null || die "evcc ist nicht als Paket installiert."
+  apt-get update -qq
+  local before after
+  before=$(dpkg-query -W -f='${Version}' evcc 2>/dev/null || echo "?")
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade evcc >/dev/null
+  after=$(dpkg-query -W -f='${Version}' evcc 2>/dev/null || echo "?")
+  if [ "$before" = "$after" ]; then
+    echo "evcc ${after} ist aktuell."
+  else
+    systemctl restart evcc
+    echo "evcc aktualisiert: ${before} -> ${after}"
+  fi
+}
+
+cmd_admin_zugang() {
+  need_root
+  local key="${1:-}"
+  [[ "$key" =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+ ]] || die "Bitte den oeffentlichen SSH-Schluessel der Verwaltungs-App angeben (ssh-ed25519 ...)."
+  id ewadmin >/dev/null 2>&1 || useradd --create-home --shell /bin/bash ewadmin
+  passwd -l ewadmin >/dev/null
+  install -d -m 700 -o ewadmin -g ewadmin /home/ewadmin/.ssh
+  printf '%s\n' "$key" > /home/ewadmin/.ssh/authorized_keys
+  chown ewadmin:ewadmin /home/ewadmin/.ssh/authorized_keys
+  chmod 600 /home/ewadmin/.ssh/authorized_keys
+  cat > /etc/sudoers.d/energieweiche <<'EOF'
+# Verwaltungs-App von Energieweiche: nur diese Befehle
+ewadmin ALL=(root) NOPASSWD: /usr/local/sbin/energieweiche-fernwartung evcc-update, /usr/local/sbin/energieweiche-fernwartung status, /usr/local/sbin/energieweiche-fernwartung netbird-update
+EOF
+  chmod 440 /etc/sudoers.d/energieweiche
+  visudo -cf /etc/sudoers.d/energieweiche >/dev/null || { rm -f /etc/sudoers.d/energieweiche; die "sudoers-Datei ungueltig"; }
+  log "Admin-Zugang eingerichtet (Benutzer ewadmin, nur per SSH-Schluessel)."
+}
+
+cmd_admin_zugang_entfernen() {
+  need_root
+  rm -f /etc/sudoers.d/energieweiche
+  if id ewadmin >/dev/null 2>&1; then userdel -r ewadmin 2>/dev/null || true; fi
+  log "Admin-Zugang entfernt."
+}
+
+# Temporaere Setup-Key-Datei nie liegen lassen, auch bei Abbruch
+trap 'rm -f "${STATE_DIR}/setup-key.tmp"' EXIT
+
+cmd_image_vorbereiten() {
+  # Aufruf: EW_ROOT=/mnt/root energieweiche-fernwartung image-vorbereiten <netbird-binary>
+  [ -n "$R" ] || die "EW_ROOT muss auf das gemountete Root-Dateisystem zeigen."
+  local nb="${1:-}"
+  [ -f "$nb" ] || die "NetBird-Binary fuer das Zielgeraet angeben."
+  install -D -m 0755 "$nb" "$NETBIRD_BIN"
+  install -D -m 0755 "$0" "${R}/usr/local/sbin/energieweiche-fernwartung"
+  write_netbird_unit
+  write_firewall
+  write_schalter
+  mkdir -p "$STATE_DIR" "${R}/etc/systemd/system/multi-user.target.wants"
+  local here; here="$(cd "$(dirname "$0")" && pwd)"
+  install -m 0644 "${here}/energieweiche-erststart.service" "${R}/etc/systemd/system/"
+  local u
+  for u in netbird.service energieweiche-firewall.service energieweiche-erststart.service energieweiche-schalter.service; do
+    ln -sf "/etc/systemd/system/${u}" "${R}/etc/systemd/system/multi-user.target.wants/${u}"
+  done
+  log "Dateien in ${R} geschrieben."
+}
+
+case "${1:-}" in
+  image-vorbereiten) shift; cmd_image_vorbereiten "$@" ;;
+  installieren) shift; cmd_installieren "$@" ;;
+  registrieren) shift; cmd_registrieren "$@" ;;
+  erststart) shift; cmd_erststart "$@" ;;
+  status) cmd_status ;;
+  aus) cmd_aus ;;
+  an) cmd_an ;;
+  schalter-pin) shift; cmd_schalter_pin "$@" ;;
+  netbird-update) cmd_netbird_update ;;
+  evcc-installieren) cmd_evcc_installieren ;;
+  evcc-update) cmd_evcc_update ;;
+  admin-zugang) shift; cmd_admin_zugang "$@" ;;
+  admin-zugang-entfernen) cmd_admin_zugang_entfernen ;;
+  version) echo "$VERSION" ;;
+  *) sed -n '2,25p' "$0"; exit 1 ;;
+esac

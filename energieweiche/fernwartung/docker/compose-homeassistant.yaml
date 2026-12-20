@@ -1,0 +1,37 @@
+# Energieweiche Fernwartung: Home Assistant (Container) + evcc + NetBird
+# Hinweis: Home Assistant im Container hat hier KEIN Host-Netzwerk. Automatische Geraeteerkennung
+# (mDNS/SSDP, Bluetooth) funktioniert dadurch nur eingeschraenkt. Fuer HA beim Kunden ist
+# Home Assistant OS (Pi oder Proxmox-VM) mit NetBird-Add-on die bessere Wahl.
+#
+# Start: docker compose -f compose-homeassistant.yaml up -d
+
+services:
+  netbird:
+    extends:
+      file: compose.yaml
+      service: netbird
+    ports:
+      - "7070:7070"
+      - "8887:8887"
+      - "8123:8123"   # Home Assistant
+
+  evcc:
+    extends:
+      file: compose.yaml
+      service: evcc
+    network_mode: service:netbird
+
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: ew-homeassistant
+    restart: unless-stopped
+    network_mode: service:netbird
+    depends_on:
+      - netbird
+    environment:
+      TZ: Europe/Berlin
+    volumes:
+      - ./ha-config:/config
+
+volumes:
+  netbird-state:

@@ -1,0 +1,4 @@
+docker/.env
+docker/evcc-daten/
+docker/ha-config/
+pi/out/
